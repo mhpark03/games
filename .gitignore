@@ -74,3 +74,5 @@ tools/sand_art/grid_chaek.png
 tools/sand_art/grid_*.png
 tools/sand_art/preview_minhwa.png
 tools/sand_art/__pycache__/
+tools/sand_art/compare_upscale.png
+tools/sand_art/cache/upscaled/

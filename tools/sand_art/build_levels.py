@@ -17,6 +17,8 @@
   - 트럭 적재량은 앱에서 "모래 수 / 목표 트럭 수"로 계산
 """
 import colorsys
+import hashlib
+import subprocess
 import json
 import os
 import re
@@ -446,6 +448,48 @@ def fetch_hi():
                 time.sleep(20)
 
 
+# ─── AI 확대 (Real-ESRGAN) ─────────────────────────────────
+# psd-editor 프로젝트에 있는 실행 파일·모델을 그대로 사용 (환경변수 SAND_ART_REALESRGAN 으로 바꿀 수 있음)
+REALESRGAN = os.environ.get('SAND_ART_REALESRGAN', 'C:/pmh/psd-editor/main/bin/realesrgan-ncnn-vulkan.exe')
+UPSCALE_BELOW = 500  # 잘라낸 그림의 긴 변이 이보다 작으면 AI 로 확대 (모래 격자 최대 175칸의 약 3배)
+UPSCALE_DIR = os.path.join(CACHE, 'upscaled')
+
+
+def _pick_model():
+    """설치된 animevideov3 모델 중 큰 배율부터 (x4 → x3 → x2). 민화처럼 색 면이 넓은 그림에 잘 맞음"""
+    mdir = os.path.join(os.path.dirname(REALESRGAN), 'models')
+    for sc in (4, 3, 2):
+        name = f'realesr-animevideov3-x{sc}'
+        if os.path.exists(os.path.join(mdir, name + '.param')) and os.path.exists(os.path.join(mdir, name + '.bin')):
+            return name, sc
+    return None
+
+
+def ai_upscale(img, tag):
+    """작은 그림을 Real-ESRGAN 으로 확대 (결과는 cache/upscaled/ 에 저장해 재사용). 실패하면 원본 그대로"""
+    if max(img.size) >= UPSCALE_BELOW or not os.path.exists(REALESRGAN):
+        return img
+    model = _pick_model()
+    if not model:
+        return img
+    os.makedirs(UPSCALE_DIR, exist_ok=True)
+    h = hashlib.md5(f'{tag}|{img.size}|{model[0]}'.encode()).hexdigest()[:16]
+    out = os.path.join(UPSCALE_DIR, h + '.png')
+    if not os.path.exists(out):
+        src = os.path.join(UPSCALE_DIR, h + '_in.png')
+        img.save(src)
+        try:
+            subprocess.run([REALESRGAN, '-i', src, '-o', out, '-n', model[0], '-s', str(model[1])],
+                           check=True, capture_output=True, timeout=300)
+        except Exception as e:  # noqa: BLE001
+            print('  AI 확대 실패 → 원본 사용:', tag, e)
+            return img
+        finally:
+            if os.path.exists(src):
+                os.remove(src)
+    return Image.open(out).convert('RGB')
+
+
 def load_image(d):
     name = d.get('file', d['key'])
     hi = os.path.join(CACHE, name + '_hi.jpg')
@@ -455,7 +499,11 @@ def load_image(d):
     if c:
         w, h = img.size
         img = crop_aspect(trim_plain(img.crop((int(c[0] * w), int(c[1] * h), int(c[2] * w), int(c[3] * h)))))
-    return img
+    # 잘라낸 그림이 작으면 AI 로 확대 (경계가 또렷해지고 잡티가 줄어 색 나누기가 깔끔해짐)
+    return ai_upscale(img, f"{d['key']}|{c}") if USE_UPSCALE else img
+
+
+USE_UPSCALE = True
 
 
 def group_colors(pal, counts, max_groups):
