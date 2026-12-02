@@ -494,6 +494,7 @@ class _SandArtScreenState extends State<SandArtScreen> with SingleTickerProvider
   void initState() {
     super.initState();
     _ticker = createTicker(_tick)..start();
+    AdService().loadRewardedAd(); // 칸 추가 광고 미리 준비
     _makeBeadSprites();
     _loadLevel();
   }
@@ -1247,6 +1248,27 @@ class _SandArtScreenState extends State<SandArtScreen> with SingleTickerProvider
 
   Future<void> _watchAdForSlot() async {
     final adService = AdService();
+    if (!adService.isAdLoaded) {
+      // 광고가 아직 준비 안 됐으면 바로 주지 않고 최대 10초 기다림 (네트워크가 없으면 그때 무료로)
+      adService.loadRewardedAd();
+      bool open = true;
+      showDialog(
+        context: context,
+        barrierDismissible: false,
+        builder: (c) => AlertDialog(
+          content: Row(children: [
+            const SizedBox(width: 24, height: 24, child: CircularProgressIndicator(strokeWidth: 3)),
+            const SizedBox(width: 16),
+            Expanded(child: Text('common.adLoading'.tr())),
+          ]),
+        ),
+      ).then((_) => open = false);
+      for (int i = 0; i < 50 && !adService.isAdLoaded && mounted; i++) {
+        await Future.delayed(const Duration(milliseconds: 200));
+      }
+      if (!mounted) return;
+      if (open) Navigator.of(context).pop();
+    }
     bool granted = false;
     void grant() {
       if (granted || !mounted) return;
