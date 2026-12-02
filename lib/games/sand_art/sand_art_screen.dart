@@ -602,8 +602,8 @@ class _SandArtScreenState extends State<SandArtScreen> with SingleTickerProvider
     List<_Vehicle>? result;
     for (int attempt = 0; attempt < 80 && result == null; attempt++) {
       final layout = _genLayout(targetCount);
-      // 대부분 여유 1칸을 남기고 생성, 어려운 그림이면 대기칸 5칸을 모두 쓰는 풀이로 완화
-      result = _assignColors(layout, attempt < 10 ? _baseSlots - 1 : _baseSlots);
+      // 대기칸 5칸 기준으로 생성 (아래 무작위 검증 플레이도 5칸 기준이라 여유칸 시도는 시간만 낭비했음)
+      result = _assignColors(layout, _baseSlots);
       // 실제 게임처럼 매번 다른 열에서 실어도 끝까지 풀리는지 3번 더 확인
       if (result != null && !_verifyPlay(result, 3)) result = null;
     }

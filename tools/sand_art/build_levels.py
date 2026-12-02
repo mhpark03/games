@@ -38,7 +38,7 @@ OUT_PREVIEW = os.path.join(ROOT, 'preview.png')
 UA = {'AIC-User-Agent': 'sand-art-level-builder', 'User-Agent': 'sand-art-level-builder'}
 
 MAX_LEVELS = 40
-FINE = 5  # 게임 격자 = 기본 격자 × 5 (모래 한 알이 아주 작아짐)
+FINE = 6  # 게임 격자 = 기본 격자 × 6 (모래 한 알이 아주 작아짐)
 MIN_ASPECT, MAX_ASPECT = 0.62, 1.6  # 그림 비율(가로/세로) 허용 범위, 벗어나면 가운데를 자름
 
 # 색 변환 설정
@@ -52,7 +52,7 @@ def candidates_path(dataset):
 
 
 def base_grid(level):
-    """기본 격자: 24x18 → 32x24 (실제 모래 격자는 × FINE: 120x90 → 160x120)"""
+    """기본 격자: 24x18 → 32x24 (실제 모래 격자는 × FINE: 144x108 → 192x144)"""
     gw = min(24 + (level - 1) * 2, 32)
     return gw, round(gw * 3 / 4)
 
