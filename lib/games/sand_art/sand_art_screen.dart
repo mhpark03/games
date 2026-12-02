@@ -568,21 +568,81 @@ class _SandArtScreenState extends State<SandArtScreen> with SingleTickerProvider
   }
 
   // ─── 레벨 생성 ─────────────────────────────────────────
-  /// 모래 한 알이 원본 그림 몇 칸×몇 칸을 합친 크기인지.
-  /// 1~30레벨 4칸, 31~60 3칸, 61~90 2칸, 91레벨부터 원본 그대로.
-  static int _grainBlock(int level) => max(1, 4 - (level - 1) ~/ 30);
+  /// 레벨별 그림 보기: (그림에서 잘라 쓸 비율, 모래 한 알이 원본 몇 칸×몇 칸인지).
+  /// 낮은 레벨은 모래 수를 줄이되 그림 전체를 굵게 만들지 않고, 주인공 부분만 잘라 형태가 보이게 함.
+  /// 1~30레벨: 가로세로 60% 영역 · 2.4칸,  31~60: 80% · 2.4칸,  61~90: 전체 · 2칸,  91~: 전체 · 원본
+  static (double, double) _viewFor(int level) => switch ((level - 1) ~/ 30) {
+        0 => (0.6, 2.4),
+        1 => (0.8, 2.4),
+        2 => (1.0, 2.0),
+        _ => (1.0, 1.0),
+      };
 
-  /// [f]×[f] 칸을 가장 많이 나온 색 하나로 합쳐 그림을 작게 만듦
-  void _coarsen(int f) {
-    final nw = gw ~/ f, nh = gh ~/ f;
-    final ox = (gw - nw * f) ~/ 2, oy = (gh - nh * f) ~/ 2;
+  /// 그림에서 가로세로 [c] 비율 크기의 창을, 눈에 띄는 부분(그림에 드문 색, 바탕색이 아닌 곳)이 가장 많은 곳으로 잘라냄.
+  /// 가운데에 가까운 곳을 조금 더 선호.
+  void _focusCrop(double c) {
+    if (c >= 1) return;
+    final cw = max(4, (gw * c).round()), ch = max(4, (gh * c).round());
+    int dist2(int a, int b) {
+      final x = palette[a], y = palette[b];
+      final dr = (x.r - y.r) * 255, dg = (x.g - y.g) * 255, db = (x.b - y.b) * 255;
+      return (dr * dr + dg * dg + db * db).round();
+    }
+    // 바탕색: 테두리에서 가장 많이 나온 색
+    final cnt = List.filled(palette.length, 0);
+    for (int x = 0; x < gw; x++) { cnt[target[0][x]]++; cnt[target[gh - 1][x]]++; }
+    for (int y = 0; y < gh; y++) { cnt[target[y][0]]++; cnt[target[y][gw - 1]]++; }
+    int bg = 0;
+    for (int i = 1; i < cnt.length; i++) { if (cnt[i] > cnt[bg]) bg = i; }
+    // 색별 드문 정도 (그림 전체에서 적게 나온 색일수록 1에 가까움)
+    final freq = List.filled(palette.length, 0);
+    for (final row in target) {
+      for (final v in row) { freq[v]++; }
+    }
+    final total = gw * gh;
+    final rare = [for (final f in freq) f == 0 ? 0.0 : min(1.0, log(total / f) / log(60))];
+    // 칸별 관심도 → 누적합
+    final sat = List.generate(gh + 1, (_) => List.filled(gw + 1, 0.0));
+    for (int y = 0; y < gh; y++) {
+      double row = 0;
+      for (int x = 0; x < gw; x++) {
+        final v = target[y][x];
+        double sc = (dist2(v, bg) > 60 * 60 ? 0.5 : 0.0) + rare[v];
+        if (x + 1 < gw && dist2(v, target[y][x + 1]) > 35 * 35) sc += 0.15;
+        if (y + 1 < gh && dist2(v, target[y + 1][x]) > 35 * 35) sc += 0.15;
+        row += sc;
+        sat[y + 1][x + 1] = sat[y][x + 1] + row;
+      }
+    }
+    double best = -1;
+    int bx = (gw - cw) ~/ 2, by = (gh - ch) ~/ 2;
+    final mx = max(1, gw - cw), my = max(1, gh - ch);
+    for (int y = 0; y <= gh - ch; y++) {
+      for (int x = 0; x <= gw - cw; x++) {
+        final sum = sat[y + ch][x + cw] - sat[y][x + cw] - sat[y + ch][x] + sat[y][x];
+        final dx = (x - (gw - cw) / 2) / mx, dy = (y - (gh - ch) / 2) / my;
+        final score = sum * (1 - 0.3 * sqrt(dx * dx + dy * dy) * 2);
+        if (score > best) { best = score; bx = x; by = y; }
+      }
+    }
+    target = [for (int y = 0; y < ch; y++) target[by + y].sublist(bx, bx + cw)];
+    gw = cw;
+    gh = ch;
+  }
+
+  /// 약 [f]×[f] 칸(소수 가능)을 가장 많이 나온 색 하나로 합쳐 그림을 작게 만듦
+  void _coarsen(double f) {
+    final nw = max(1, (gw / f).floor()), nh = max(1, (gh / f).floor());
+    final sx = gw / nw, sy = gh / nh;
     final cnt = List.filled(palette.length, 0);
     target = List.generate(nh, (r) => List.generate(nw, (c) {
           cnt.fillRange(0, cnt.length, 0);
-          int best = target[oy + r * f][ox + c * f];
-          for (int y = 0; y < f; y++) {
-            for (int x = 0; x < f; x++) {
-              final v = target[oy + r * f + y][ox + c * f + x];
+          final y0 = (r * sy).floor(), y1 = max(y0 + 1, ((r + 1) * sy).floor());
+          final x0 = (c * sx).floor(), x1 = max(x0 + 1, ((c + 1) * sx).floor());
+          int best = target[y0][x0];
+          for (int y = y0; y < y1; y++) {
+            for (int x = x0; x < x1; x++) {
+              final v = target[y][x];
               if (++cnt[v] > cnt[best]) best = v;
             }
           }
@@ -604,8 +664,9 @@ class _SandArtScreenState extends State<SandArtScreen> with SingleTickerProvider
       truckColors = art.truckColors;
       artTitle = art.artist.isEmpty ? art.title : '${art.title} · ${art.artist}';
       target = List.generate(gh, (r) => List.generate(gw, (c) => art.data.codeUnitAt(r * gw + c) - 48));
-      // 낮은 레벨은 모래를 크게(여러 칸을 한 알로 합침) 해서 수를 줄이고, 30레벨마다 한 단계씩 잘게
-      final f = _grainBlock(level);
+      // 낮은 레벨은 주인공 부분만 잘라 모래 수를 줄이고, 30레벨마다 더 넓게·잘게
+      final (crop, f) = _viewFor(level);
+      _focusCrop(crop);
       if (f > 1) _coarsen(f);
     } else {
       gw = min(24 + (level - 1) * 2, 32);
@@ -950,7 +1011,7 @@ class _SandArtScreenState extends State<SandArtScreen> with SingleTickerProvider
   double get roadCell => cell;
 
   /// 도로 위 트럭 길이 (px)
-  double truckLenPx(_Vehicle v) => v.len * roadCell * (v.size == 0 ? 0.78 : 1.0);
+  double truckLenPx(_Vehicle v) => v.len * roadCell * (v.size == 0 ? 0.78 : v.len >= 3 ? 0.82 : 1.0);
 
   /// 화면 양옆 밖으로 이어지는 숨은 도로 길이 (가장 긴 트럭보다 길게)
   double get roadMarginPx => roadCell * 3.2;
@@ -1337,7 +1398,9 @@ class _SandArtScreenState extends State<SandArtScreen> with SingleTickerProvider
                 ),
                 // 대기칸 카운터 + 추가 버튼
                 Positioned(
-                  left: 0, right: 0, top: roadRect.bottom + 4,
+                  left: landscape ? lotRect.left : 0,
+                  width: landscape ? lotRect.width : cons.maxWidth,
+                  top: landscape ? lotRect.top - 38 : roadRect.bottom + 4,
                   child: Center(
                     child: GestureDetector(
                       onTap: _showAddSlotDialog,
@@ -1375,7 +1438,9 @@ class _SandArtScreenState extends State<SandArtScreen> with SingleTickerProvider
                   ),
                 if (toast != null)
                   Positioned(
-                    left: 0, right: 0, top: lotRect.top + lotRect.height / 2 - 20,
+                    left: landscape ? lotRect.left : 0,
+                    width: landscape ? lotRect.width : cons.maxWidth,
+                    top: lotRect.top + lotRect.height / 2 - 20,
                     child: IgnorePointer(
                       child: Center(
                         child: Opacity(
@@ -1401,8 +1466,15 @@ class _SandArtScreenState extends State<SandArtScreen> with SingleTickerProvider
   /// 주차장 칸은 26px 고정(좁은 화면만 축소), 세로 칸 수는 화면 높이에 맞춤, 남는 공간은 그림판
   Size? _layoutSize; // 마지막 화면 크기 (레벨이 바뀌면 새 그림 비율로 다시 계산)
 
+  bool landscape = false; // 가로 화면: 왼쪽 그림+도로, 오른쪽 주차장
+
   void _computeLayout(double w, double h) {
     _layoutSize = Size(w, h);
+    landscape = w > h * 1.25 && w >= 480;
+    if (landscape) {
+      _computeLandscape(w, h);
+      return;
+    }
     const pad = 8.0, top = 10.0, gapRoad = 12.0, gapLot = 30.0;
     contentW = min(w, 520.0);
     final roadH = max(48.0, min(h * 0.085, 56.0)); // 주차장 크기 트럭 + 채운 비율 글자가 들어가도록
@@ -1430,6 +1502,37 @@ class _SandArtScreenState extends State<SandArtScreen> with SingleTickerProvider
     roadRect = Rect.fromLTWH(0, canvasRect.bottom + gapRoad, w, roadH);
     final lotTop = roadRect.bottom + gapLot;
     lotRect = Rect.fromLTWH((w - cell * _lotCols) / 2, lotTop, cell * _lotCols, lotH);
+  }
+
+  /// 가로 화면: 오른쪽에 주차장(위에 대기칸 표시), 왼쪽에 그림판과 그 아래 도로
+  void _computeLandscape(double w, double h) {
+    const pad = 8.0, gapRoad = 12.0, counterH = 34.0, gapMid = 20.0;
+    // 1) 주차장: 높이에 맞춰 세로 칸 수, 폭은 화면의 45% 이내
+    final cellW = min(_cellPx, (w * 0.45) / _lotCols);
+    final rows = ((h - counterH - pad * 2) / cellW).floor().clamp(_minLotRows, _maxLotRows);
+    final prev = fitRows;
+    fitRows = rows;
+    if (pendingStart && prev == 0) {
+      pendingStart = false;
+      WidgetsBinding.instance.addPostFrameCallback((_) { if (mounted) _prepareLevel(); });
+    }
+    cell = min(cellW, max(10.0, (h - counterH - pad * 2) / _lotRows));
+    final lotW = cell * _lotCols, lotH = cell * _lotRows;
+    final lotLeft = w - pad - lotW;
+    final lotTop = counterH + pad + max(0.0, (h - counterH - pad * 2 - lotH) / 2);
+    lotRect = Rect.fromLTWH(lotLeft, lotTop, lotW, lotH);
+    contentW = lotW;
+    // 2) 왼쪽: 그림판 + 도로 (도로는 왼쪽 영역 폭 전체)
+    final leftW = lotLeft - gapMid;
+    final roadH = max(48.0, min(h * 0.12, 56.0));
+    final aspect = gh == 0 ? 4 / 3 : gw / gh;
+    final canvasMaxH = h - pad * 2 - 6 - gapRoad - roadH;
+    double cw = leftW - 24;
+    double ch = cw / aspect;
+    if (ch > canvasMaxH) { ch = canvasMaxH; cw = ch * aspect; }
+    final top = pad + 6 + max(0.0, (canvasMaxH - ch) / 2);
+    canvasRect = Rect.fromLTWH((leftW - cw) / 2, top, cw, ch);
+    roadRect = Rect.fromLTWH(0, canvasRect.bottom + gapRoad, leftW, roadH);
   }
 
 }
@@ -1591,7 +1694,14 @@ class _Painter extends CustomPainter {
         break;
       case _VState.inSlot:
       case _VState.leaving:
-        if (!v.queued) _drawRoadVehicle(canvas, v);
+        if (!v.queued) {
+          // 도로 양끝 밖(숨은 구간)의 트럭은 그리지 않음 (가로 화면에서 주차장과 겹치지 않게)
+          canvas.save();
+          canvas.clipRect(Rect.fromLTRB(s.roadRect.left, s.roadRect.top - s.roadCell * 2,
+              s.roadRect.right, s.roadRect.bottom + s.roadCell));
+          _drawRoadVehicle(canvas, v);
+          canvas.restore();
+        }
         break;
       default:
         break;
@@ -1636,8 +1746,8 @@ class _Painter extends CustomPainter {
     final hStraight = cellSz * len - cellSz * 0.28;
     // 대각선이어도 가로·세로 트럭과 거의 같은 길이로 (너무 길어 보이지 않게)
     final hDiag = hStraight * 1.05;
-    // 소형 트럭은 2칸을 차지하지만 짧게 (약 1.6칸)
-    final h = (hStraight + (hDiag - hStraight) * dt) * (small ? 0.78 : 1.0);
+    // 소형 트럭은 2칸을 차지하지만 짧게 (약 1.6칸), 대형 트럭은 3칸을 차지하지만 짧게 (약 2.4칸)
+    final h = (hStraight + (hDiag - hStraight) * dt) * (small ? 0.78 : len >= 3 ? 0.82 : 1.0);
     final base = s.truckColors[color];
     final dark = Color.lerp(base, Colors.black, 0.35)!;
     final shade = Color.lerp(base, Colors.black, 0.16)!;
