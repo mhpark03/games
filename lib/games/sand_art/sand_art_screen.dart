@@ -568,6 +568,30 @@ class _SandArtScreenState extends State<SandArtScreen> with SingleTickerProvider
   }
 
   // ─── 레벨 생성 ─────────────────────────────────────────
+  /// 모래 한 알이 원본 그림 몇 칸×몇 칸을 합친 크기인지.
+  /// 1~30레벨 4칸, 31~60 3칸, 61~90 2칸, 91레벨부터 원본 그대로.
+  static int _grainBlock(int level) => max(1, 4 - (level - 1) ~/ 30);
+
+  /// [f]×[f] 칸을 가장 많이 나온 색 하나로 합쳐 그림을 작게 만듦
+  void _coarsen(int f) {
+    final nw = gw ~/ f, nh = gh ~/ f;
+    final ox = (gw - nw * f) ~/ 2, oy = (gh - nh * f) ~/ 2;
+    final cnt = List.filled(palette.length, 0);
+    target = List.generate(nh, (r) => List.generate(nw, (c) {
+          cnt.fillRange(0, cnt.length, 0);
+          int best = target[oy + r * f][ox + c * f];
+          for (int y = 0; y < f; y++) {
+            for (int x = 0; x < f; x++) {
+              final v = target[oy + r * f + y][ox + c * f + x];
+              if (++cnt[v] > cnt[best]) best = v;
+            }
+          }
+          return best;
+        }));
+    gw = nw;
+    gh = nh;
+  }
+
   void _startLevel([int artShift = 0]) {
     if (fitRows > 0) _lotRows = fitRows;
     if (artLevels.isNotEmpty) {
@@ -580,6 +604,9 @@ class _SandArtScreenState extends State<SandArtScreen> with SingleTickerProvider
       truckColors = art.truckColors;
       artTitle = art.artist.isEmpty ? art.title : '${art.title} · ${art.artist}';
       target = List.generate(gh, (r) => List.generate(gw, (c) => art.data.codeUnitAt(r * gw + c) - 48));
+      // 낮은 레벨은 모래를 크게(여러 칸을 한 알로 합침) 해서 수를 줄이고, 30레벨마다 한 단계씩 잘게
+      final f = _grainBlock(level);
+      if (f > 1) _coarsen(f);
     } else {
       gw = min(24 + (level - 1) * 2, 32);
       gh = (gw * 3 / 4).round();
