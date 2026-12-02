@@ -1,0 +1,11 @@
+# 레벨에서 뺄 그림 (한 줄에 하나, 후보 key). '#' 뒤는 설명
+wmc_Korean_Chaekkori_Google_Art_Project_jpg   # 책거리: 바탕이 대부분이라 흐릿함
+cma_148855                                     # 사계산수도: 수묵 위주라 흐릿함
+wmc_Chaekgeori_19th_century_Anonymous_jpg      # 책거리: 바탕이 대부분
+cma_160458                                     # 백납도: 병풍 전체 사진, 그림이 너무 작음
+cma_160859                                     # 백납도(앞면): 같은 이유
+wmc_Ch_aekkori_Screen_Mid_19th_century_Philadelphia_Museum_of_Ar   # 책거리 병풍: 바탕이 대부분
+wmc_Scholar_s_Books_and_Objects_Chaekkeori_LACMA_M_89_128_3_of_3   # 같은 책거리 병풍(LACMA 2/3)과 거의 같음
+cma_152317   # 연화백로도: 바탕이 흐려 잘 안 보임
+wmc__1779_jpg   # 민화(가로로 긴 띠 그림): 형태가 잘 안 보임
+cma_159482      # 원숭이유희도: 주황색 위주로 뭉개짐

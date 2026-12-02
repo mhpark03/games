@@ -606,6 +606,23 @@
       "extraLife": "追加ライフ",
       "extraLifeMessage": "広告を見てライフを1つ追加できます。",
       "tapToSort": "タップしてビー玉を落とそう！"
+    },
+    "sandArt": {
+      "name": "サンドアートトラック",
+      "subtitle": "絵の砂をトラックに積もう！",
+      "description": "絵に積もった色の砂を同じ色の車に積んで全部空にしよう！砂は一番下の列から積まれます。",
+      "levelClear": "絵を空にしました！",
+      "levelValue": "レベル {level}",
+      "nextLevel": "次のレベル",
+      "slotsFull": "待機スペースが満杯です！",
+      "stuckTitle": "これ以上積めません",
+      "stuckMessage": "待機スペースが満杯です。\n広告を見て1つ追加しますか？",
+      "stuckNoSlot": "待機スペースが満杯です。\nもう一度挑戦しよう！",
+      "addSlot": "スペース追加",
+      "addSlotMessage": "広告を見ると待機スペースが1つ増えます。（最大7）",
+      "watchAd": "広告を見る",
+      "maxSlots": "待機スペースは最大7つです",
+      "preparing": "絵を準備中…"
     }
   },
   "dialog": {

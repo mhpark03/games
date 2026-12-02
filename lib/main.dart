@@ -26,6 +26,7 @@ import 'games/number_sums/services/game_storage.dart' as number_sums;
 import 'games/mole/mole_screen.dart';
 import 'games/bubble/bubble_screen.dart';
 import 'games/marble_sort/marble_sort_screen.dart';
+import 'games/sand_art/sand_art_screen.dart';
 import 'services/ad_service.dart';
 import 'services/input_sdk_service.dart';
 import 'package:google_mobile_ads/google_mobile_ads.dart';
@@ -3316,6 +3317,20 @@ class _HomeScreenState extends State<HomeScreen> {
                                   context,
                                   MaterialPageRoute(
                                     builder: (context) => const MarbleSortScreen(),
+                                  ),
+                                ),
+                              ),
+                              _buildGameTile(
+                                context,
+                                title: 'games.sandArt.name'.tr(),
+                                subtitle: 'games.sandArt.subtitle'.tr(),
+                                icon: Icons.local_shipping,
+                                color: Colors.amber.shade800,
+                                description: 'games.sandArt.description'.tr(),
+                                onTap: () => Navigator.push(
+                                  context,
+                                  MaterialPageRoute(
+                                    builder: (context) => const SandArtScreen(),
                                   ),
                                 ),
                               ),

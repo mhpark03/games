@@ -606,6 +606,23 @@
       "extraLife": "추가 생명",
       "extraLifeMessage": "광고를 시청하면 생명을 1개 추가로 받을 수 있습니다.",
       "tapToSort": "화면을 탭하여 구슬을 떨어뜨리세요!"
+    },
+    "sandArt": {
+      "name": "모래 아트 트럭",
+      "subtitle": "그림의 모래를 트럭에 실어 비우세요!",
+      "description": "그림판에 쌓인 색 모래를 같은 색 차에 실어 모두 비우세요! 모래는 맨 아래줄에서부터 실립니다.",
+      "levelClear": "그림 비우기 완료!",
+      "levelValue": "레벨 {level}",
+      "nextLevel": "다음 레벨",
+      "slotsFull": "대기칸이 가득 찼어요!",
+      "stuckTitle": "더 이상 실을 수 없어요",
+      "stuckMessage": "대기칸이 가득 찼어요.\n광고를 보고 대기칸을 1개 추가할까요?",
+      "stuckNoSlot": "대기칸이 가득 찼어요.\n다시 도전해 보세요!",
+      "addSlot": "대기칸 추가",
+      "addSlotMessage": "광고를 시청하면 대기칸이 1개 늘어납니다. (최대 7칸)",
+      "watchAd": "광고 보기",
+      "maxSlots": "대기칸은 최대 7칸입니다",
+      "preparing": "그림 준비 중…"
     }
   },
   "dialog": {

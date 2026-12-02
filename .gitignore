@@ -62,3 +62,15 @@ build_apk.ps1
 
 # Firebase config (contains API key)
 android/app/google-services.json
+tools/sand_art/cache/
+tools/sand_art/preview.png
+tools/sand_art/compare.png
+tools/sand_art/bead_mock.png
+tools/sand_art/bead_mock2.png
+tools/sand_art/crop_sheet.png
+tools/sand_art/render_*.png
+tools/sand_art/truck_sizes.png
+tools/sand_art/grid_chaek.png
+tools/sand_art/grid_*.png
+tools/sand_art/preview_minhwa.png
+tools/sand_art/__pycache__/

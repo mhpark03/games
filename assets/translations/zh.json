@@ -606,6 +606,23 @@
       "extraLife": "额外生命",
       "extraLifeMessage": "观看广告可获得一条额外生命。",
       "tapToSort": "点击屏幕放下弹珠！"
+    },
+    "sandArt": {
+      "name": "沙画卡车",
+      "subtitle": "把画里的沙子装上卡车！",
+      "description": "把画中堆积的彩色沙子装进同色车辆，直到清空！沙子从最下面一行开始装载。",
+      "levelClear": "画已清空！",
+      "levelValue": "第 {level} 关",
+      "nextLevel": "下一关",
+      "slotsFull": "等待位已满！",
+      "stuckTitle": "无法继续装载",
+      "stuckMessage": "等待位已满。\n观看广告增加一个等待位？",
+      "stuckNoSlot": "等待位已满。\n再试一次吧！",
+      "addSlot": "增加等待位",
+      "addSlotMessage": "观看广告可增加一个等待位。（最多7个）",
+      "watchAd": "观看广告",
+      "maxSlots": "等待位最多7个",
+      "preparing": "正在准备画作…"
     }
   },
   "dialog": {

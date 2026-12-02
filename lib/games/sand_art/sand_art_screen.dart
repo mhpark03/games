@@ -1,0 +1,1563 @@
+import 'dart:convert';
+import 'dart:math';
+import 'dart:typed_data';
+import 'package:flutter/material.dart';
+import 'package:flutter/scheduler.dart';
+import 'package:flutter/services.dart' show rootBundle;
+import 'dart:ui' as ui;
+import 'package:easy_localization/easy_localization.dart' hide TextDirection;
+import 'package:shared_preferences/shared_preferences.dart';
+import '../../services/ad_service.dart';
+
+/// 모래 아트 트럭 (Sand Art Trucks)
+/// - 그림판에는 그림 모양대로 색 모래가 쌓여 있음
+/// - 주차장의 차량을 탭하면 화살표 방향으로 빠져나가 도로 대기칸으로 이동
+/// - 대기칸의 차량은 그림판 맨 아래줄에서 같은 색 모래를 실음 (위 모래는 아래로 떨어짐)
+/// - 차량이 가득 차면 떠나고, 그림판을 모두 비우면 클리어
+/// - 대기칸이 가득 차고 모두 실을 모래가 없으면 게임 오버
+
+// ─── 팔레트 ─────────────────────────────────────────────
+const List<Color> _palette = [
+  Color(0xFFE53935), // 0 빨강
+  Color(0xFF1E5FD8), // 1 파랑
+  Color(0xFF2E9E3E), // 2 초록
+  Color(0xFFFDD835), // 3 노랑
+  Color(0xFFFB8C00), // 4 주황
+  Color(0xFFF3EFE6), // 5 흰색
+  Color(0xFF8E24AA), // 6 보라
+  Color(0xFF7B4A2E), // 7 갈색
+  Color(0xFFEC5A9A), // 8 분홍
+  Color(0xFF4FC3F7), // 9 하늘
+];
+
+const int _lotCols = 12;
+const double _cellPx = 26; // 주차장 한 칸 크기 (트럭이 잘 보이고 누르기 편한 크기)
+const int _minLotRows = 9, _maxLotRows = 14;
+
+/// 주차장 세로 칸 수: 화면 높이에 맞춰 레벨 시작 때 정함 (9~14)
+int _lotRows = 12;
+const int _baseSlots = 5;
+const int _maxSlots = 7;
+/// 주차장에 여유 있게 들어가는 최대 차량 수 (칸 수의 약 28%, 최대 40): 12x9 → 30대, 12x12 이상 → 40대
+int _maxTrucks() => min((_lotCols * _lotRows * 0.28).floor(), 40);
+
+/// 레벨별 목표 차량 수: 레벨이 오를수록 많아짐
+int _targetTrucks(int level) => min(18 + level * 2, _maxTrucks());
+
+/// 중형 트럭 적재량 = 모래 수 / (목표 차량 수 × 1.02) 를 10 단위로 올림
+/// (소형 40% × 0.8배 + 중형 40% × 1배 + 대형 20% × 1.5배 → 평균 1.02배)
+int _carCapacityFor(int grains, int level) =>
+    max(10, ((grains / (_targetTrucks(level) * 1.02)) / 10).ceil() * 10);
+
+/// assets/sand_art/levels.json 의 그림 한 장
+class _ArtLevel {
+  final String title, artist;
+  final int w, h;
+  final List<Color> palette; // 그림 색 (최대 16)
+  final List<int> groups; // 그림 색 → 트럭 색 계열
+  final List<Color> truckColors; // 트럭 색 계열
+  final String data;
+  _ArtLevel(this.title, this.artist, this.w, this.h, this.palette, this.groups, this.truckColors, this.data);
+
+  static Color _hex(Object c) => Color(0xFF000000 | int.parse(c as String, radix: 16));
+
+  static List<_ArtLevel> parse(String json) => [
+        for (final e in jsonDecode(json) as List)
+          _ArtLevel(
+            e['title'] as String,
+            e['artist'] as String,
+            e['w'] as int,
+            e['h'] as int,
+            [for (final c in e['palette'] as List) _hex(c)],
+            // 예전 데이터(계열 없음)는 그림 색 = 트럭 색
+            e['groups'] == null
+                ? List.generate((e['palette'] as List).length, (i) => i)
+                : [for (final g in e['groups'] as List) g as int],
+            [for (final c in (e['truckColors'] ?? e['palette']) as List) _hex(c)],
+            e['data'] as String,
+          )
+      ];
+}
+
+// ─── 그림 정의 (u: 0~4, v: 0~3 좌표계) ────────────────────
+typedef _Fn = bool Function(double u, double v);
+
+class _Shape {
+  final int color;
+  final _Fn test;
+  const _Shape(this.color, this.test);
+}
+
+bool _circle(double u, double v, double cx, double cy, double r) =>
+    (u - cx) * (u - cx) + (v - cy) * (v - cy) <= r * r;
+bool _ellipse(double u, double v, double cx, double cy, double rx, double ry) =>
+    ((u - cx) * (u - cx)) / (rx * rx) + ((v - cy) * (v - cy)) / (ry * ry) <= 1;
+bool _rect(double u, double v, double x0, double y0, double x1, double y1) =>
+    u >= x0 && u <= x1 && v >= y0 && v <= y1;
+bool _tri(double u, double v, Offset a, Offset b, Offset c) {
+  double s(Offset p1, Offset p2, double x, double y) =>
+      (x - p2.dx) * (p1.dy - p2.dy) - (p1.dx - p2.dx) * (y - p2.dy);
+  final d1 = s(a, b, u, v), d2 = s(b, c, u, v), d3 = s(c, a, u, v);
+  final neg = d1 < 0 || d2 < 0 || d3 < 0, pos = d1 > 0 || d2 > 0 || d3 > 0;
+  return !(neg && pos);
+}
+
+final List<List<_Shape>> _pictures = [
+  // 사과
+  [
+    _Shape(9, (u, v) => true),
+    _Shape(0, (u, v) => _circle(u, v, 1.75, 1.8, 0.95) || _circle(u, v, 2.35, 1.8, 0.95)),
+    _Shape(7, (u, v) => _rect(u, v, 1.97, 0.35, 2.13, 0.95)),
+    _Shape(2, (u, v) => _ellipse(u, v, 2.55, 0.6, 0.4, 0.18)),
+  ],
+  // 하트
+  [
+    _Shape(3, (u, v) => true),
+    _Shape(0, (u, v) {
+      final x = (u - 2.0) / 1.1, y = -(v - 1.4) / 1.1;
+      final a = x * x + y * y - 1;
+      return a * a * a - x * x * y * y * y <= 0;
+    }),
+    _Shape(5, (u, v) => _circle(u, v, 1.45, 0.95, 0.16)),
+  ],
+  // 바다 위 해
+  [
+    _Shape(9, (u, v) => true),
+    _Shape(3, (u, v) => _circle(u, v, 2.0, 1.55, 0.75)),
+    _Shape(5, (u, v) => _ellipse(u, v, 0.8, 0.6, 0.5, 0.2) || _ellipse(u, v, 3.2, 0.45, 0.45, 0.17)),
+    _Shape(1, (u, v) => v > 1.95 + 0.08 * sin(u * 6)),
+  ],
+  // 버섯
+  [
+    _Shape(2, (u, v) => true),
+    _Shape(5, (u, v) => _rect(u, v, 1.6, 1.4, 2.4, 2.75)),
+    _Shape(0, (u, v) => _ellipse(u, v, 2.0, 1.45, 1.45, 1.05) && v <= 1.5),
+    _Shape(5, (u, v) =>
+        _circle(u, v, 1.5, 0.95, 0.22) || _circle(u, v, 2.4, 0.8, 0.25) || _circle(u, v, 2.95, 1.25, 0.18)),
+    _Shape(7, (u, v) => v > 2.75),
+  ],
+  // 집
+  [
+    _Shape(9, (u, v) => true),
+    _Shape(2, (u, v) => v > 2.5),
+    _Shape(4, (u, v) => _rect(u, v, 1.0, 1.35, 3.0, 2.5)),
+    _Shape(0, (u, v) => _tri(u, v, const Offset(0.7, 1.4), const Offset(2.0, 0.35), const Offset(3.3, 1.4))),
+    _Shape(7, (u, v) => _rect(u, v, 1.75, 1.75, 2.25, 2.5)),
+    _Shape(3, (u, v) => _rect(u, v, 1.2, 1.6, 1.55, 1.95) || _rect(u, v, 2.45, 1.6, 2.8, 1.95)),
+  ],
+  // 꽃
+  [
+    _Shape(1, (u, v) => true),
+    _Shape(2, (u, v) => _rect(u, v, 1.92, 1.3, 2.08, 3.0) || _ellipse(u, v, 2.4, 2.3, 0.35, 0.14)),
+    _Shape(8, (u, v) {
+      for (int i = 0; i < 6; i++) {
+        final a = i * pi / 3;
+        if (_circle(u, v, 2.0 + 0.48 * cos(a), 1.05 + 0.48 * sin(a), 0.34)) return true;
+      }
+      return false;
+    }),
+    _Shape(3, (u, v) => _circle(u, v, 2.0, 1.05, 0.3)),
+  ],
+  // 물고기
+  [
+    _Shape(1, (u, v) => true),
+    _Shape(4, (u, v) =>
+        _ellipse(u, v, 1.8, 1.5, 1.15, 0.75) ||
+        _tri(u, v, const Offset(2.7, 1.5), const Offset(3.6, 0.8), const Offset(3.6, 2.2))),
+    _Shape(5, (u, v) => _circle(u, v, 1.15, 1.3, 0.2)),
+    _Shape(9, (u, v) => _circle(u, v, 0.4, 0.6, 0.1) || _circle(u, v, 0.25, 0.3, 0.07)),
+  ],
+  // 나무
+  [
+    _Shape(9, (u, v) => true),
+    _Shape(7, (u, v) => _rect(u, v, 1.75, 1.6, 2.25, 3.0)),
+    _Shape(2, (u, v) => _circle(u, v, 2.0, 1.15, 0.85) || _circle(u, v, 1.4, 1.45, 0.5) || _circle(u, v, 2.6, 1.45, 0.5)),
+    _Shape(0, (u, v) => _circle(u, v, 1.6, 0.9, 0.13) || _circle(u, v, 2.4, 1.2, 0.13) || _circle(u, v, 1.9, 1.6, 0.13)),
+  ],
+  // 돛단배
+  [
+    _Shape(9, (u, v) => true),
+    _Shape(1, (u, v) => v > 2.3),
+    _Shape(7, (u, v) => _tri(u, v, const Offset(0.9, 2.0), const Offset(3.1, 2.0), const Offset(2.6, 2.55)) ||
+        _tri(u, v, const Offset(0.9, 2.0), const Offset(2.6, 2.55), const Offset(1.4, 2.55))),
+    _Shape(5, (u, v) => _tri(u, v, const Offset(2.05, 0.35), const Offset(2.05, 1.85), const Offset(3.0, 1.85)) ||
+        _tri(u, v, const Offset(1.95, 0.6), const Offset(1.95, 1.85), const Offset(1.2, 1.85))),
+    _Shape(0, (u, v) => _rect(u, v, 2.05, 0.2, 2.35, 0.35)),
+  ],
+  // 아이스크림
+  [
+    _Shape(8, (u, v) => true),
+    _Shape(4, (u, v) => _tri(u, v, const Offset(1.4, 1.4), const Offset(2.6, 1.4), const Offset(2.0, 2.95))),
+    _Shape(5, (u, v) => _circle(u, v, 2.0, 1.0, 0.6) || _circle(u, v, 1.55, 1.3, 0.3) || _circle(u, v, 2.45, 1.3, 0.3)),
+    _Shape(7, (u, v) => _circle(u, v, 2.0, 0.55, 0.38)),
+    _Shape(0, (u, v) => _circle(u, v, 2.0, 0.12, 0.13)),
+  ],
+];
+
+// ─── 모델 ───────────────────────────────────────────────
+enum _VState { parked, exiting, toSlot, inSlot, leaving }
+
+/// 8방향: 0 위, 1 오른쪽 위, 2 오른쪽, 3 오른쪽 아래, 4 아래, 5 왼쪽 아래, 6 왼쪽, 7 왼쪽 위
+const List<Point<int>> _dirs = [
+  Point(0, -1), Point(1, -1), Point(1, 0), Point(1, 1),
+  Point(0, 1), Point(-1, 1), Point(-1, 0), Point(-1, -1),
+];
+
+class _Vehicle {
+  final int x, y; // 꼬리 셀
+  final int len; // 차지하는 칸 수: 소형·중형 2칸, 대형 3칸
+  final int size; // 0 소형 (2칸, 짧게 그림), 1 중형 (2칸), 2 대형 (3칸)
+  final int dir; // 0~7 (_dirs)
+  int color = 0;
+  int capacity = 0;
+  int remaining = 0;
+  int inFlight = 0;
+  _VState state = _VState.parked;
+  int slot = -1;
+  double t = 0; // 애니메이션 진행
+  double exitDist = 0; // 진행 방향 칸 수
+  Offset exitFrom = Offset.zero, exitTo = Offset.zero;
+  double bump = 0, bumpDist = 0; // 막힘 애니메이션
+  double pourTimer = 0;
+
+  _Vehicle(this.x, this.y, this.len, this.dir, [this.size = 1]);
+
+  Point<int> get v => _dirs[dir];
+  bool get diagonal => dir.isOdd;
+
+  /// 차지하는 셀 (꼬리 → 머리)
+  List<Point<int>> cells() => List.generate(len, (i) => Point(x + v.x * i, y + v.y * i));
+
+  bool inLot() => cells().every((p) => p.x >= 0 && p.y >= 0 && p.x < _lotCols && p.y < _lotRows);
+
+  /// 진행 방향의 셀들 (가까운 순, 주차장 밖에 나가기 전까지)
+  List<Point<int>> path() {
+    final r = <Point<int>>[];
+    var px = x + v.x * (len - 1) + v.x, py = y + v.y * (len - 1) + v.y;
+    while (px >= 0 && py >= 0 && px < _lotCols && py < _lotRows) {
+      r.add(Point(px, py));
+      px += v.x;
+      py += v.y;
+    }
+    return r;
+  }
+
+  /// 위쪽(0)을 기준으로 시계 방향 회전각
+  double get angle => dir * pi / 4;
+
+  /// 대각선 한 칸 이동이 지나가는 2x2 칸 모서리 번호 (두 대각선이 X자로 겹치는지 판정용)
+  static int corner(Point<int> p, Point<int> d) => min(p.y, p.y + d.y) * 64 + min(p.x, p.x + d.x);
+
+  /// 차량 몸통이 지나는 모서리들 (대각선 차량만)
+  List<int> bodyCorners() {
+    if (!diagonal) return const [];
+    final cs = cells();
+    return [for (int i = 0; i < len - 1; i++) corner(cs[i], v)];
+  }
+
+  /// 빠져나가는 길에 지나는 모서리들 (가까운 순, 대각선 차량만) - path()와 같은 순서
+  List<int> pathCorners() {
+    if (!diagonal) return const [];
+    var p = cells().last;
+    final r = <int>[];
+    for (final q in path()) {
+      r.add(corner(p, v));
+      p = q;
+    }
+    return r;
+  }
+}
+
+/// 열별 모래 더미 + "맨 아래 색 → 열 목록" 색인 (모래가 수천 알이어도 빠르게 고르기 위함)
+class _Board {
+  final List<List<int>> cols; // 각 열: 위→아래 순서, 마지막 원소가 맨 아래 모래
+  final List<List<int>> byColor; // 트럭 색 계열별: 맨 아래 모래가 그 계열인 열 번호들
+  final List<int> pos; // 열 → byColor 안의 위치
+  final List<int> groupOf; // 그림 색 → 트럭 색 계열
+
+  _Board(this.cols, int nGroups, this.groupOf)
+      : byColor = List.generate(nGroups, (_) => <int>[]),
+        pos = List.filled(cols.length, -1) {
+    for (int c = 0; c < cols.length; c++) {
+      if (cols[c].isNotEmpty) _add(c, groupOf[cols[c].last]);
+    }
+  }
+
+  _Board.copy(_Board o)
+      : cols = [for (final c in o.cols) List<int>.of(c)],
+        byColor = [for (final l in o.byColor) List<int>.of(l)],
+        pos = List<int>.of(o.pos),
+        groupOf = o.groupOf;
+
+  void _add(int c, int color) {
+    pos[c] = byColor[color].length;
+    byColor[color].add(c);
+  }
+
+  void _remove(int c, int color) {
+    final l = byColor[color];
+    final i = pos[c];
+    final last = l.removeLast();
+    if (last != c) {
+      l[i] = last;
+      pos[last] = i;
+    }
+    pos[c] = -1;
+  }
+
+  bool has(int color) => byColor[color].isNotEmpty;
+
+  /// 맨 아래가 [color]인 열 하나를 무작위로 (없으면 -1)
+  int pick(int color, Random rng) {
+    final l = byColor[color];
+    return l.isEmpty ? -1 : l[rng.nextInt(l.length)];
+  }
+
+  int version = 0; // 모래가 빠질 때마다 증가 (화면용 모래 더미 다시 계산)
+
+  /// [c]열 맨 아래 모래 한 알 빼기 (위 모래가 한 칸 내려옴).
+  /// 열이 완전히 비면 양옆 모래가 실제로 무너져 들어와 구멍을 메움 (수직 절벽 방지, 실을 수도 있음)
+  void take(int c) {
+    final col = cols[c];
+    final color = col.removeLast();
+    _remove(c, groupOf[color]);
+    if (col.isNotEmpty) {
+      _add(c, groupOf[col.last]);
+    } else {
+      _collapseInto(c);
+    }
+    version++;
+  }
+
+  static const int collapseDiff = 2;
+
+  /// 빈 열 [hole] 주변 높이 차가 collapseDiff 이하가 될 때까지 모래를 덩어리로 흘려보냄
+  void _collapseInto(int hole) {
+    final queue = <int>[hole];
+    int guard = 0;
+    while (queue.isNotEmpty && guard++ < 4000) {
+      final x = queue.removeLast();
+      for (final n in [x - 1, x + 1]) {
+        if (n < 0 || n >= cols.length) continue;
+        final d = cols[n].length - cols[x].length;
+        if (d > collapseDiff) {
+          _moveTop(n, x, (d - collapseDiff + 1) ~/ 2);
+          queue..add(x)..add(n);
+        } else if (-d > collapseDiff && cols[n].isNotEmpty) {
+          // (반대 방향은 원래 비어 있지 않던 열끼리만 - 다른 빈 열은 그 열이 빌 때 처리)
+          _moveTop(x, n, (-d - collapseDiff + 1) ~/ 2);
+          queue..add(x)..add(n);
+        }
+      }
+    }
+  }
+
+  /// [from]열 맨 위 [k]알을 [to]열 맨 위로 (덩어리째)
+  void _moveTop(int from, int to, int k) {
+    k = min(k, cols[from].length - 1); // 보내는 열은 비우지 않음
+    if (k <= 0) return;
+    final block = cols[from].sublist(0, k);
+    cols[from].removeRange(0, k);
+    final wasEmpty = cols[to].isEmpty;
+    cols[to].insertAll(0, block);
+    if (wasEmpty) _add(to, groupOf[cols[to].last]); // 빈 열에 떨어진 모래가 새 맨 아래
+  }
+
+  /// 화면에 보일 모래 더미: 게임 규칙(어느 열에서 실리는지)은 그대로 두고,
+  /// 옆 열보다 [diff]알 넘게 높은 열의 맨 위 알갱이를 낮은 옆 열 위로 흘려 자연스러운 비탈로 보이게 함.
+  /// (맨 아래 줄은 건드리지 않음 - 빈 열에는 흘려보내지 않음)
+  List<List<int>> displayCols(int diff) {
+    final n = cols.length;
+    // 1) 높이(숫자)만으로 먼저 무너뜨려 보고, 이웃 사이로 옮겨야 할 알갱이 수(흐름)를 기록
+    final h = [for (final c in cols) c.length];
+    final flow = List<int>.filled(n, 0); // flow[x]: x → x+1 로 옮길 양 (음수면 x+1 → x)
+    bool moved = true;
+    int guard = 0;
+    while (moved && guard++ < 2000) {
+      moved = false;
+      for (int x = 0; x < n - 1; x++) {
+        if (h[x] == 0 || h[x + 1] == 0) continue; // 빈 열(맨 아래 줄)에는 흘려보내지 않음
+        final d = h[x] - h[x + 1];
+        if (d > diff) {
+          final k = (d - diff + 1) ~/ 2;
+          h[x] -= k;
+          h[x + 1] += k;
+          flow[x] += k;
+          moved = true;
+        } else if (-d > diff) {
+          final k = (-d - diff + 1) ~/ 2;
+          h[x + 1] -= k;
+          h[x] += k;
+          flow[x] -= k;
+          moved = true;
+        }
+      }
+    }
+    // 2) 실제 알갱이를 맨 위에서부터 덩어리로 옮김 (오른쪽 흐름은 왼→오, 왼쪽 흐름은 오→왼 순서)
+    final out = [for (final c in cols) List<int>.of(c)];
+    void move(int from, int to, int k) {
+      k = min(k, out[from].length);
+      if (k <= 0) return;
+      final block = out[from].sublist(0, k);
+      out[from].removeRange(0, k);
+      out[to].insertAll(0, block);
+    }
+    for (int x = 0; x < n - 1; x++) {
+      if (flow[x] > 0) move(x, x + 1, flow[x]);
+    }
+    for (int x = n - 2; x >= 0; x--) {
+      if (flow[x] < 0) move(x + 1, x, -flow[x]);
+    }
+    return out;
+  }
+
+}
+
+class _Grain {
+  final int color;
+  final Offset from;
+  final _Vehicle owner;
+  final double jitter;
+  double t = 0;
+  _Grain(this.color, this.from, this.owner, this.jitter);
+}
+
+// ─── 화면 ───────────────────────────────────────────────
+class SandArtScreen extends StatefulWidget {
+  const SandArtScreen({super.key});
+
+  @override
+  State<SandArtScreen> createState() => _SandArtScreenState();
+}
+
+class _SandArtScreenState extends State<SandArtScreen> with SingleTickerProviderStateMixin {
+  static const _prefKey = 'sand_art_level';
+  late final Ticker _ticker;
+  Duration _last = Duration.zero;
+  final Random _rng = Random();
+
+  int level = 1;
+  int gw = 24, gh = 18; // 그림 크기
+  List<_ArtLevel> artLevels = [];
+  List<Color> palette = _palette;
+  String artTitle = '';
+  int carCap = 24, smallCap = 20, busCap = 36; // 레벨별 적재량 (소형 0.8배 / 중형 1배 / 대형 1.5배)
+  List<List<int>> target = [];
+  _Board board = _Board([], 0, const []); // 그림판 모래
+  List<int> groupOf = []; // 그림 색 → 트럭 색 계열
+  List<Color> truckColors = []; // 트럭 색 계열
+  List<double> colOff = []; // 열별 낙하 애니메이션 오프셋 (셀 단위)
+  int totalGrains = 0;
+  int taken = 0;
+  List<_Vehicle> vehicles = [];
+  List<_Grain> grains = [];
+  int slotCount = _baseSlots;
+  List<_Vehicle?> slots = [];
+  bool ready = false;
+  bool ended = false;
+  bool preparing = false; // 레벨 만드는 중 ("그림 준비 중" 표시)
+  String? toast;
+  double toastT = 0;
+
+  int fitRows = 0; // 현재 화면에 맞는 주차장 세로 칸 수 (0 = 아직 모름)
+
+  // 화면용 모래 더미 (모래가 옆으로 흘러내린 모습) - 판이 바뀔 때만 다시 계산
+  static const int slideDiff = 2;
+  List<List<int>>? _view;
+  int _viewVersion = -1;
+  _Board? _viewBoard;
+  List<List<int>> viewCols() {
+    if (_view == null || _viewVersion != board.version || !identical(_viewBoard, board)) {
+      _view = board.displayCols(slideDiff);
+      _viewVersion = board.version;
+      _viewBoard = board;
+    }
+    return _view!;
+  }
+
+  // 입체 구슬 그림 (구슬 하나를 미리 그려두고 색만 바꿔 한 번에 찍음)
+  static const double beadSprite = 64;
+  ui.Image? beadImg, glossImg;
+  List<int> paletteArgb = [];
+  bool pendingStart = false;
+
+  // 레이아웃 캐시
+  Rect canvasRect = Rect.zero, roadRect = Rect.zero, lotRect = Rect.zero;
+  double cell = 0;
+  double contentW = 0;
+
+  @override
+  void initState() {
+    super.initState();
+    _ticker = createTicker(_tick)..start();
+    _makeBeadSprites();
+    _loadLevel();
+  }
+
+  @override
+  void dispose() {
+    _ticker.dispose();
+    super.dispose();
+  }
+
+  /// 구슬 몸통(가운데 밝고 테두리 어두운 회색 → 색을 곱해 씀)과 반짝이는 점을 이미지로 준비
+  Future<void> _makeBeadSprites() async {
+    const sz = beadSprite;
+    const c = Offset(sz / 2, sz / 2);
+    final r1 = ui.PictureRecorder();
+    final c1 = Canvas(r1);
+    c1.drawCircle(
+        c,
+        sz * 0.47,
+        Paint()
+          ..shader = ui.Gradient.radial(const Offset(sz * 0.42, sz * 0.4), sz * 0.55,
+              const [Color(0xFFFFFFFF), Color(0xFFF0F0F0), Color(0xFFA6A6A6)], const [0.0, 0.6, 1.0]));
+    final r2 = ui.PictureRecorder();
+    final c2 = Canvas(r2);
+    c2.drawCircle(
+        const Offset(sz * 0.36, sz * 0.32),
+        sz * 0.14,
+        Paint()
+          ..shader = ui.Gradient.radial(const Offset(sz * 0.36, sz * 0.32), sz * 0.14,
+              const [Color(0xCCFFFFFF), Color(0x00FFFFFF)]));
+    final a = await r1.endRecording().toImage(sz.toInt(), sz.toInt());
+    final b = await r2.endRecording().toImage(sz.toInt(), sz.toInt());
+    beadImg = a;
+    glossImg = b;
+    if (mounted) setState(() {});
+  }
+
+  Future<void> _loadLevel() async {
+    try {
+      final p = await SharedPreferences.getInstance();
+      level = p.getInt(_prefKey) ?? 1;
+    } catch (_) {}
+    try {
+      artLevels = _ArtLevel.parse(await rootBundle.loadString('assets/sand_art/levels.json'));
+    } catch (_) {
+      artLevels = []; // 없으면 기본 도형 그림 사용
+    }
+    if (fitRows == 0) {
+      pendingStart = true; // 화면 크기를 알고 나서 시작 (주차장 크기를 정해야 함)
+      if (mounted) setState(() {});
+    } else {
+      _startLevel();
+    }
+  }
+
+  Future<void> _saveLevel() async {
+    try {
+      final p = await SharedPreferences.getInstance();
+      await p.setInt(_prefKey, level);
+    } catch (_) {}
+  }
+
+  /// "그림 준비 중"을 먼저 화면에 보여준 뒤 레벨 생성 (복잡한 그림은 조금 걸릴 수 있음)
+  void _prepareLevel() {
+    setState(() => preparing = true);
+    Future.delayed(const Duration(milliseconds: 60), () {
+      if (!mounted) return;
+      _startLevel();
+      setState(() => preparing = false);
+    });
+  }
+
+  // ─── 레벨 생성 ─────────────────────────────────────────
+  void _startLevel([int artShift = 0]) {
+    if (fitRows > 0) _lotRows = fitRows;
+    if (artLevels.isNotEmpty) {
+      // 명화 레벨 (레벨 수를 넘으면 처음부터 반복)
+      final art = artLevels[(level - 1 + artShift) % artLevels.length];
+      gw = art.w;
+      gh = art.h;
+      palette = art.palette;
+      groupOf = art.groups;
+      truckColors = art.truckColors;
+      artTitle = art.artist.isEmpty ? art.title : '${art.title} · ${art.artist}';
+      target = List.generate(gh, (r) => List.generate(gw, (c) => art.data.codeUnitAt(r * gw + c) - 48));
+    } else {
+      gw = min(24 + (level - 1) * 2, 32);
+      gh = (gw * 3 / 4).round();
+      palette = _palette;
+      groupOf = List.generate(_palette.length, (i) => i);
+      truckColors = _palette;
+      artTitle = '';
+      final pic = _pictures[(level - 1) % _pictures.length];
+      target = List.generate(gh, (r) => List.generate(gw, (c) {
+        final u = (c + 0.5) / gw * 4, v = (r + 0.5) / gh * 3;
+        int col = 0;
+        for (final s in pic) {
+          if (s.test(u, v)) col = s.color;
+        }
+        return col;
+      }));
+    }
+    paletteArgb = [for (final c in palette) c.toARGB32()];
+    carCap = _carCapacityFor(gw * gh, level);
+    smallCap = max(10, (carCap * 0.8 / 10).round() * 10);
+    busCap = (carCap * 1.5 / 10).round() * 10;
+
+    final nColors = {for (final row in target) ...row}.length;
+    final targetCount = (gw * gh / (carCap * 1.02)).ceil() + nColors + 2;
+    List<_Vehicle>? result;
+    for (int attempt = 0; attempt < 80 && result == null; attempt++) {
+      final layout = _genLayout(targetCount);
+      // 대부분 여유 1칸을 남기고 생성, 어려운 그림이면 대기칸 5칸을 모두 쓰는 풀이로 완화
+      result = _assignColors(layout, attempt < 10 ? _baseSlots - 1 : _baseSlots);
+      // 실제 게임처럼 매번 다른 열에서 실어도 끝까지 풀리는지 3번 더 확인
+      if (result != null && !_verifyPlay(result, 3)) result = null;
+    }
+    if (result == null && artLevels.isNotEmpty && artShift < artLevels.length - 1) {
+      // 그래도 안 되면 다음 그림으로 대체 (빈 레벨 방지)
+      _startLevel(artShift + 1);
+      return;
+    }
+    vehicles = result ?? [];
+    board = _initBoard();
+    colOff = List.filled(gw, 0.0);
+    totalGrains = gw * gh;
+    taken = 0;
+    grains = [];
+    slotCount = _baseSlots;
+    slots = List.filled(_maxSlots, null);
+    ended = false;
+    ready = true;
+    if (mounted) setState(() {});
+  }
+
+  /// 배치 순서대로: 각 차량의 경로는 앞서 배치된 차량과 겹치지 않음
+  /// → 역순으로 빼면 항상 풀 수 있음. 반환 리스트는 "제거 순서".
+  List<_Vehicle> _genLayout(int target) {
+    final occ = List.generate(_lotRows, (_) => List<_Vehicle?>.filled(_lotCols, null));
+    final usedCorners = <int>{};
+    final placed = <_Vehicle>[];
+    int tries = 0;
+    while (placed.length < target + 8 && tries < 8000) {
+      tries++;
+      // 소형(2칸, 짧게) 40%, 중형(2칸) 40%, 대형(3칸) 20%
+      final r = _rng.nextDouble();
+      final size = r < 0.4 ? 0 : (r < 0.8 ? 1 : 2);
+      final len = size == 2 ? 3 : 2;
+      final v = _Vehicle(_rng.nextInt(_lotCols), _rng.nextInt(_lotRows), len, _rng.nextInt(8), size);
+      if (!v.inLot()) continue;
+      if (v.cells().any((p) => occ[p.y][p.x] != null)) continue;
+      if (v.path().any((p) => occ[p.y][p.x] != null)) continue;
+      // 대각선 차량끼리 X자로 겹치거나, 빠져나가는 길이 다른 대각선 차량을 가로지르지 않게
+      if (v.bodyCorners().any(usedCorners.contains)) continue;
+      if (v.pathCorners().any(usedCorners.contains)) continue;
+      usedCorners.addAll(v.bodyCorners());
+      // 마주보는 차량끼리 영원히 막히지 않도록 경로 위 기존 차량은 이미 위에서 배제됨
+      for (final p in v.cells()) { occ[p.y][p.x] = v; }
+      placed.add(v);
+    }
+    return placed.reversed.toList();
+  }
+
+  _Board _initBoard() =>
+      _Board(List.generate(gw, (c) => [for (int r = 0; r < gh; r++) target[r][c]]), truckColors.length, groupOf);
+
+  int _capOf(_Vehicle v) => v.size == 2 ? busCap : (v.size == 0 ? smallCap : carCap);
+
+  /// 대기칸 차량들([slotColor], [slotNeed])이 실을 수 있는 만큼 싣기. 실은 모래 수 반환.
+  int _simPour(_Board sim, List<int> slotColor, List<int> slotNeed) {
+    int removed = 0;
+    bool progress = true;
+    while (progress) {
+      progress = false;
+      for (int i = 0; i < slotColor.length; i++) {
+        while (slotNeed[i] > 0) {
+          final c = sim.pick(slotColor[i], _rng);
+          if (c < 0) break;
+          sim.take(c);
+          slotNeed[i]--;
+          removed++;
+          progress = true;
+        }
+      }
+    }
+    for (int i = slotColor.length - 1; i >= 0; i--) {
+      if (slotNeed[i] == 0) {
+        slotColor.removeAt(i);
+        slotNeed.removeAt(i);
+      }
+    }
+    return removed;
+  }
+
+  /// 제거 순서대로 차량을 대기칸(여유 1칸 남김)에 넣는다고 시뮬레이션하여 색/용량 결정.
+  /// 새 차량의 색은 "넣었을 때 가장 많이 실리고 대기칸이 덜 막히는 색"을 미리 계산해 고름.
+  /// 각 색의 마지막 차량은 남은 양만큼만 실음.
+  List<_Vehicle>? _assignColors(List<_Vehicle> order, int simSlotLimit) {
+    final sim = _initBoard();
+    final count = <int, int>{};
+    for (final row in target) {
+      for (final c in row) { count[groupOf[c]] = (count[groupOf[c]] ?? 0) + 1; }
+    }
+    final assigned = <int, int>{for (final k in count.keys) k: 0};
+    int left = gw * gh;
+    final slotColor = <int>[], slotNeed = <int>[];
+    final used = <_Vehicle>[];
+    int idx = 0;
+    while (true) {
+      left -= _simPour(sim, slotColor, slotNeed);
+      if (left == 0) return used;
+      if (slotColor.length >= simSlotLimit || idx >= order.length) return null;
+      final v = order[idx++];
+      // 후보 색: 맨 아래줄에 보이고 아직 배정 안 된 모래가 남은 색
+      // 맨 아래줄에 많이 보이는 색 계열 4개까지만 미리 계산 (모래가 많아도 빠르게)
+      final cands = [for (final k in count.keys) if (sim.has(k) && assigned[k]! < count[k]!) k]
+        ..sort((a, b) => sim.byColor[b].length.compareTo(sim.byColor[a].length));
+      if (cands.isEmpty) return null;
+      if (cands.length > 4) cands.removeRange(4, cands.length);
+      // 각 후보를 넣어보고 평가: 대기칸에 남는 차 수(적을수록 좋음), 실린 양(많을수록 좋음)
+      final scored = <MapEntry<int, double>>[];
+      for (final color in cands) {
+        final cap = min(_capOf(v), count[color]! - assigned[color]!);
+        final simCopy = _Board.copy(sim);
+        final sc = [...slotColor, color], sn = [...slotNeed, cap];
+        final got = _simPour(simCopy, sc, sn);
+        scored.add(MapEntry(color, -sc.length * 1000.0 + got + _rng.nextDouble() * 30));
+      }
+      scored.sort((x, y) => y.value.compareTo(x.value));
+      // 상위 2개 중 랜덤 (변화를 주기 위해)
+      final color = scored[scored.length > 1 && _rng.nextDouble() < 0.3 ? 1 : 0].key;
+      final cap = min(_capOf(v), count[color]! - assigned[color]!);
+      assigned[color] = assigned[color]! + cap;
+      v.color = color;
+      v.capacity = cap;
+      v.remaining = cap;
+      slotColor.add(color);
+      slotNeed.add(cap);
+      used.add(v);
+    }
+  }
+
+  /// 정해진 트럭 순서로, 대기칸 5칸 규칙으로 [times]번 끝까지 실어봄 (매번 실을 열을 무작위로)
+  bool _verifyPlay(List<_Vehicle> order, int times) {
+    for (int t = 0; t < times; t++) {
+      final b = _initBoard();
+      final sc = <int>[], sn = <int>[];
+      int idx = 0, left = gw * gh;
+      while (true) {
+        left -= _simPour(b, sc, sn);
+        if (left == 0) break;
+        if (sc.length >= _baseSlots || idx >= order.length) return false;
+        sc.add(order[idx].color);
+        sn.add(order[idx].capacity);
+        idx++;
+      }
+    }
+    return true;
+  }
+
+  // ─── 입력 ─────────────────────────────────────────────
+  int get _reservedSlots => slots.take(slotCount).where((s) => s != null).length;
+
+  void _onTap(Offset pos) {
+    if (!ready || ended) return;
+    if (!lotRect.contains(pos)) return;
+    // 탭 위치와 차량 몸통(꼬리~머리 선분) 거리가 가장 가까운 차
+    _Vehicle? hit;
+    double best = cell * 0.6;
+    for (final v in vehicles) {
+      if (v.state != _VState.parked) continue;
+      final cs = v.cells();
+      final a = _cellCenter(cs.first), b = _cellCenter(cs.last);
+      final d = _segDist(pos, a, b);
+      if (d < best) { best = d; hit = v; }
+    }
+    if (hit == null) return;
+    final v = hit;
+    // 경로 확인
+    int free = 0;
+    bool blocked = false;
+    final parkedCorners = <int>{
+      for (final o in vehicles)
+        if (o.state == _VState.parked && o != v) ...o.bodyCorners()
+    };
+    final path = v.path(), pc = v.pathCorners();
+    for (int i = 0; i < path.length; i++) {
+      if (v.diagonal && parkedCorners.contains(pc[i])) { blocked = true; break; }
+      if (_occupant(path[i].x, path[i].y) != null) { blocked = true; break; }
+      free++;
+    }
+    if (blocked) {
+      v.bump = 0.0001;
+      v.bumpDist = free + 0.25;
+      return;
+    }
+    if (_reservedSlots >= slotCount) {
+      _showToast('games.sandArt.slotsFull'.tr());
+      v.bump = 0.0001;
+      v.bumpDist = 0.25;
+      return;
+    }
+    final s = slots.indexWhere((x) => x == null);
+    if (s < 0 || s >= slotCount) return;
+    slots[s] = v;
+    v.slot = s;
+    v.state = _VState.exiting;
+    v.t = 0;
+    v.exitDist = free + v.len.toDouble() + 0.5;
+    setState(() {});
+  }
+
+  Offset _cellCenter(Point<int> p) =>
+      Offset(lotRect.left + (p.x + 0.5) * cell, lotRect.top + (p.y + 0.5) * cell);
+
+  static double _segDist(Offset p, Offset a, Offset b) {
+    final ab = b - a;
+    final l2 = ab.distanceSquared;
+    final t = l2 == 0 ? 0.0 : (((p - a).dx * ab.dx + (p - a).dy * ab.dy) / l2).clamp(0.0, 1.0);
+    return (p - (a + ab * t)).distance;
+  }
+
+  _Vehicle? _occupant(int x, int y) {
+    for (final v in vehicles) {
+      if (v.state != _VState.parked) continue;
+      for (final p in v.cells()) {
+        if (p.x == x && p.y == y) return v;
+      }
+    }
+    return null;
+  }
+
+  void _showToast(String s) {
+    toast = s;
+    toastT = 1.5;
+  }
+
+  // ─── 좌표 계산 ─────────────────────────────────────────
+  Offset _vehicleCenter(_Vehicle v) {
+    final cs = v.cells();
+    final cx = cs.map((p) => p.x).reduce((a, b) => a + b) / cs.length + 0.5;
+    final cy = cs.map((p) => p.y).reduce((a, b) => a + b) / cs.length + 0.5;
+    return Offset(lotRect.left + cx * cell, lotRect.top + cy * cell);
+  }
+
+  Offset _dirVec(int dir) => Offset(_dirs[dir].x.toDouble(), _dirs[dir].y.toDouble());
+
+  Rect slotRect(int i, int count) {
+    final w = contentW / _maxSlots;
+    final startX = roadRect.center.dx - w * count / 2;
+    return Rect.fromLTWH(startX + i * w + 3, roadRect.top + 6, w - 6, roadRect.height - 12);
+  }
+
+  Offset _slotCenter(int i) => slotRect(i, slotCount).center;
+
+  Rect _pixRect(int r, int c) {
+    final pw = canvasRect.width / gw, ph = canvasRect.height / gh;
+    return Rect.fromLTWH(canvasRect.left + c * pw, canvasRect.top + r * ph, pw, ph);
+  }
+
+  // ─── 게임 루프 ─────────────────────────────────────────
+  void _tick(Duration now) {
+    final dt = _last == Duration.zero ? 0.016 : min((now - _last).inMicroseconds / 1e6, 0.05);
+    _last = now;
+    if (!ready || cell == 0) return;
+    bool changed = false;
+
+    if (toastT > 0) { toastT -= dt; changed = true; if (toastT <= 0) toast = null; }
+
+    for (final v in vehicles) {
+      if (v.bump > 0) {
+        v.bump += dt / 0.35;
+        if (v.bump >= 1) v.bump = 0;
+        changed = true;
+      }
+      switch (v.state) {
+        case _VState.exiting:
+          if (v.t == 0) v.exitFrom = _vehicleCenter(v);
+          v.t += dt * 14 / v.exitDist;
+          if (v.t >= 1) {
+            v.exitTo = v.exitFrom + _dirVec(v.dir) * v.exitDist * cell;
+            v.state = _VState.toSlot;
+            v.t = 0;
+          }
+          changed = true;
+          break;
+        case _VState.toSlot:
+          v.t += dt / 0.4;
+          if (v.t >= 1) {
+            v.t = 1;
+            v.state = _VState.inSlot;
+            v.pourTimer = 0;
+          }
+          changed = true;
+          break;
+        case _VState.inSlot:
+          if (v.remaining > 0) {
+            v.pourTimer -= dt;
+            while (v.pourTimer <= 0 && v.remaining > 0) {
+              final c = board.pick(v.color, _rng);
+              if (c >= 0) {
+                final grainColor = board.cols[c].last; // 날아가는 모래는 그림 색 그대로
+                board.take(c);
+                colOff[c] += 1;
+                taken++;
+                v.remaining--;
+                // 날아가는 모래 효과는 일정 개수까지만 (모래가 많아도 가볍게)
+                if (grains.length < 260) {
+                  v.inFlight++;
+                  final pr = _pixRect(gh - 1, c);
+                  grains.add(_Grain(grainColor, pr.center, v, _rng.nextDouble() - 0.5));
+                }
+                v.pourTimer += 1.0 / carCap; // 승용차 기준 약 1초에 가득
+                changed = true;
+              } else {
+                v.pourTimer = 0.1;
+              }
+            }
+          } else if (v.inFlight == 0) {
+            v.state = _VState.leaving;
+            v.t = 0;
+            changed = true;
+          }
+          break;
+        case _VState.leaving:
+          v.t += dt / 0.5;
+          if (v.t >= 1) {
+            slots[v.slot] = null;
+            v.slot = -1;
+            v.t = 1;
+          }
+          changed = true;
+          break;
+        case _VState.parked:
+          break;
+      }
+    }
+    vehicles.removeWhere((v) => v.state == _VState.leaving && v.t >= 1);
+
+    for (int c = 0; c < colOff.length; c++) {
+      if (colOff[c] > 0) {
+        // 모래가 아래로 흘러내림 (쌓인 만큼 빠르게)
+        colOff[c] = max(0.0, colOff[c] - dt * (30 + colOff[c] * 8));
+        changed = true;
+      }
+    }
+    for (final g in grains) {
+      g.t += dt / 0.3;
+      if (g.t >= 1) g.owner.inFlight--;
+    }
+    if (grains.isNotEmpty) {
+      grains.removeWhere((g) => g.t >= 1);
+      changed = true;
+    }
+
+    if (!ended) _checkEnd();
+    if (changed && mounted) setState(() {});
+  }
+
+  void _checkEnd() {
+    if (taken >= totalGrains && grains.isEmpty) {
+      ended = true;
+      level++;
+      _saveLevel();
+      Future.delayed(const Duration(milliseconds: 500), () { if (mounted) _showClear(); });
+      return;
+    }
+    // 막힘: 대기칸 가득 + 이동/붓기 없음 + 부을 곳 없음
+    if (_reservedSlots < slotCount || grains.isNotEmpty) return;
+    for (final v in slots.take(slotCount)) {
+      if (v == null || v.state != _VState.inSlot) return;
+      if (v.remaining == 0) return;
+      if (board.has(v.color)) return;
+    }
+    ended = true;
+    Future.delayed(const Duration(milliseconds: 300), () { if (mounted) _showStuck(); });
+  }
+
+  // ─── 다이얼로그 ────────────────────────────────────────
+  void _showClear() {
+    showDialog(
+      context: context,
+      barrierDismissible: false,
+      builder: (c) => AlertDialog(
+        title: Text('games.sandArt.levelClear'.tr(), textAlign: TextAlign.center,
+            style: const TextStyle(fontWeight: FontWeight.bold, color: Color(0xFFE08A1E))),
+        content: Text('games.sandArt.levelValue'.tr(namedArgs: {'level': '${level - 1}'}),
+            textAlign: TextAlign.center, style: const TextStyle(fontSize: 18)),
+        actions: [
+          TextButton(
+            onPressed: () { Navigator.pop(c); Navigator.pop(context); },
+            child: Text('app.close'.tr()),
+          ),
+          ElevatedButton(
+            style: ElevatedButton.styleFrom(backgroundColor: const Color(0xFFE08A1E), foregroundColor: Colors.white),
+            onPressed: () { Navigator.pop(c); _prepareLevel(); },
+            child: Text('games.sandArt.nextLevel'.tr()),
+          ),
+        ],
+      ),
+    );
+  }
+
+  void _showStuck() {
+    final canAdd = slotCount < _maxSlots;
+    showDialog(
+      context: context,
+      barrierDismissible: false,
+      builder: (c) => AlertDialog(
+        title: Text('games.sandArt.stuckTitle'.tr(), textAlign: TextAlign.center,
+            style: const TextStyle(fontWeight: FontWeight.bold, color: Colors.redAccent)),
+        content: Text(canAdd ? 'games.sandArt.stuckMessage'.tr() : 'games.sandArt.stuckNoSlot'.tr(),
+            textAlign: TextAlign.center),
+        actions: [
+          TextButton(
+            onPressed: () { Navigator.pop(c); _prepareLevel(); },
+            child: Text('common.tryAgain'.tr()),
+          ),
+          if (canAdd)
+            ElevatedButton(
+              style: ElevatedButton.styleFrom(backgroundColor: const Color(0xFFE08A1E), foregroundColor: Colors.white),
+              onPressed: () { Navigator.pop(c); _watchAdForSlot(); },
+              child: Text('games.sandArt.addSlot'.tr()),
+            ),
+        ],
+      ),
+    );
+  }
+
+  void _showAddSlotDialog() {
+    if (slotCount >= _maxSlots) {
+      _showToast('games.sandArt.maxSlots'.tr());
+      return;
+    }
+    showDialog(
+      context: context,
+      builder: (c) => AlertDialog(
+        title: Text('games.sandArt.addSlot'.tr()),
+        content: Text('games.sandArt.addSlotMessage'.tr()),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(c), child: Text('app.cancel'.tr())),
+          ElevatedButton(
+            onPressed: () { Navigator.pop(c); _watchAdForSlot(); },
+            child: Text('games.sandArt.watchAd'.tr()),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Future<void> _watchAdForSlot() async {
+    final adService = AdService();
+    bool granted = false;
+    void grant() {
+      if (granted || !mounted) return;
+      granted = true;
+      setState(() {
+        slotCount = min(slotCount + 1, _maxSlots);
+        ended = false;
+      });
+    }
+    final result = await adService.showRewardedAd(
+      onUserEarnedReward: (ad, reward) => grant(),
+    );
+    if (!result && mounted) {
+      grant();
+      adService.loadRewardedAd();
+    }
+  }
+
+  // ─── 빌드 ─────────────────────────────────────────────
+  @override
+  Widget build(BuildContext context) {
+    final total = gw * gh;
+    final pct = total == 0 ? 0 : (taken * 100 / total).floor();
+    return Scaffold(
+      backgroundColor: const Color(0xFFF6E3C4),
+      body: SafeArea(
+        child: Column(children: [
+          SizedBox(
+            height: 48,
+            child: Row(children: [
+              IconButton(
+                icon: const Icon(Icons.arrow_back, color: Color(0xFF6B4A2B)),
+                onPressed: () => Navigator.pop(context),
+              ),
+              Expanded(
+                child: Column(mainAxisAlignment: MainAxisAlignment.center, children: [
+                  Text('games.sandArt.levelValue'.tr(namedArgs: {'level': '$level'}),
+                      textAlign: TextAlign.center,
+                      style: const TextStyle(fontSize: 20, fontWeight: FontWeight.w900, color: Color(0xFF6B4A2B))),
+                  if (artTitle.isNotEmpty)
+                    Text(artTitle,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        textAlign: TextAlign.center,
+                        style: const TextStyle(fontSize: 11, color: Color(0xFF8B6A4B))),
+                ]),
+              ),
+              SizedBox(
+                width: 48,
+                child: Text('$pct%', textAlign: TextAlign.center,
+                    style: const TextStyle(fontWeight: FontWeight.bold, color: Color(0xFF6B4A2B))),
+              ),
+            ]),
+          ),
+          Expanded(
+            child: LayoutBuilder(builder: (ctx, cons) {
+              _computeLayout(cons.maxWidth, cons.maxHeight);
+              return Stack(children: [
+                GestureDetector(
+                  behavior: HitTestBehavior.opaque,
+                  onTapDown: (d) => _onTap(d.localPosition),
+                  child: CustomPaint(
+                    size: Size(cons.maxWidth, cons.maxHeight),
+                    painter: _Painter(this),
+                  ),
+                ),
+                // 대기칸 카운터 + 추가 버튼
+                Positioned(
+                  left: 0, right: 0, top: roadRect.bottom + 4,
+                  child: Center(
+                    child: GestureDetector(
+                      onTap: _showAddSlotDialog,
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
+                        decoration: BoxDecoration(
+                          color: Colors.white.withValues(alpha: 0.85),
+                          borderRadius: BorderRadius.circular(16),
+                          boxShadow: const [BoxShadow(color: Colors.black26, blurRadius: 3, offset: Offset(0, 2))],
+                        ),
+                        child: Row(mainAxisSize: MainAxisSize.min, children: [
+                          Text('$_reservedSlots/$slotCount',
+                              style: const TextStyle(fontWeight: FontWeight.w900, fontSize: 16, color: Color(0xFF555566))),
+                          const SizedBox(width: 6),
+                          Icon(Icons.add_circle,
+                              color: slotCount < _maxSlots ? Colors.green : Colors.grey, size: 22),
+                        ]),
+                      ),
+                    ),
+                  ),
+                ),
+                if (preparing)
+                  Positioned.fill(
+                    child: Container(
+                      color: Colors.black.withValues(alpha: 0.25),
+                      alignment: Alignment.center,
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 12),
+                        decoration: BoxDecoration(
+                            color: Colors.black.withValues(alpha: 0.7), borderRadius: BorderRadius.circular(20)),
+                        child: Text('games.sandArt.preparing'.tr(),
+                            style: const TextStyle(color: Colors.white, fontSize: 15)),
+                      ),
+                    ),
+                  ),
+                if (toast != null)
+                  Positioned(
+                    left: 0, right: 0, top: lotRect.top + lotRect.height / 2 - 20,
+                    child: IgnorePointer(
+                      child: Center(
+                        child: Opacity(
+                          opacity: toastT.clamp(0.0, 1.0),
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+                            decoration: BoxDecoration(
+                                color: Colors.black.withValues(alpha: 0.75), borderRadius: BorderRadius.circular(20)),
+                            child: Text(toast!, style: const TextStyle(color: Colors.white, fontSize: 15)),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+              ]);
+            }),
+          ),
+        ]),
+      ),
+    );
+  }
+
+  /// 주차장 칸은 26px 고정(좁은 화면만 축소), 세로 칸 수는 화면 높이에 맞춤, 남는 공간은 그림판
+  void _computeLayout(double w, double h) {
+    const pad = 8.0, top = 10.0, gapRoad = 12.0, gapLot = 30.0;
+    contentW = min(w, 520.0);
+    final roadH = min(h * 0.085, 56.0);
+    final fixed = top + gapRoad + roadH + gapLot + pad;
+    // 1) 이 화면에 맞는 세로 칸 수 (그림판에 최소 38% 높이를 남김)
+    final cellW = min(_cellPx, (contentW - 16) / _lotCols);
+    final lotAvail = h - fixed - h * 0.38;
+    final rows = (lotAvail / cellW).floor().clamp(_minLotRows, _maxLotRows);
+    final prev = fitRows;
+    fitRows = rows;
+    if (pendingStart && prev == 0) {
+      pendingStart = false;
+      WidgetsBinding.instance.addPostFrameCallback((_) { if (mounted) _prepareLevel(); });
+    }
+    // 2) 현재 레벨의 주차장 크기로 칸 크기 결정
+    cell = min(cellW, max(10.0, (h - fixed - h * 0.3) / _lotRows));
+    final lotH = cell * _lotRows;
+    // 3) 남은 높이는 모두 그림판 (그림 원래 비율 유지)
+    final aspect = gh == 0 ? 4 / 3 : gw / gh;
+    final canvasMaxH = h - fixed - lotH - 6;
+    double cw = contentW - 20;
+    double ch = cw / aspect;
+    if (ch > canvasMaxH) { ch = canvasMaxH; cw = ch * aspect; }
+    canvasRect = Rect.fromLTWH((w - cw) / 2, top, cw, ch);
+    roadRect = Rect.fromLTWH(0, canvasRect.bottom + gapRoad, w, roadH);
+    final lotTop = roadRect.bottom + gapLot;
+    lotRect = Rect.fromLTWH((w - cell * _lotCols) / 2, lotTop, cell * _lotCols, lotH);
+  }
+
+}
+
+// ─── 페인터 ─────────────────────────────────────────────
+class _Painter extends CustomPainter {
+  final _SandArtScreenState s;
+  _Painter(this.s);
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    if (!s.ready) return;
+    _drawCanvas(canvas);
+    _drawRoad(canvas, size);
+    _drawLot(canvas);
+    for (final v in s.vehicles) {
+      if (v.state == _VState.parked) _drawParked(canvas, v);
+    }
+    for (final v in s.vehicles) {
+      if (v.state != _VState.parked) _drawMoving(canvas, v);
+    }
+    _drawGrains(canvas);
+  }
+
+  void _drawCanvas(Canvas canvas) {
+    final r = s.canvasRect;
+    // 나무 액자
+    final frame = RRect.fromRectAndRadius(r.inflate(6), const Radius.circular(10));
+    canvas.drawRRect(frame.shift(const Offset(0, 4)), Paint()..color = Colors.black.withValues(alpha: 0.18));
+    canvas.drawRRect(frame, Paint()..color = const Color(0xFFFFF4E0));
+    canvas.drawRRect(frame, Paint()
+      ..color = const Color(0xFFD9B98C)
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 3);
+    canvas.drawRect(r, Paint()..color = const Color(0xFFE9E4DA));
+    canvas.save();
+    canvas.clipRect(r);
+    final p = Paint();
+    final ph = r.height / s.gh;
+    final pw = r.width / s.gw;
+    final beads = s.beadImg != null && s.glossImg != null && s.paletteArgb.length == s.palette.length;
+    final view = s.viewCols();
+    // 1) 바탕: 같은 색 구간을 한 번에 (구슬 사이 틈은 조금 어두운 같은 색)
+    for (int x = 0; x < s.gw; x++) {
+      final col = view[x]; // 위→아래, 마지막이 맨 아래
+      final n = col.length;
+      if (n == 0) continue;
+      final off = s.colOff[x] * ph;
+      final left = r.left + x * pw;
+      int j = 0;
+      while (j < n) {
+        int k = j;
+        while (k + 1 < n && col[k + 1] == col[j]) {
+          k++;
+        }
+        final top = r.top + (s.gh - n + j) * ph - off;
+        final bottom = r.top + (s.gh - n + k + 1) * ph - off;
+        final c = s.palette[col[j]];
+        p.color = beads ? Color.lerp(c, Colors.black, 0.45)! : c;
+        canvas.drawRect(Rect.fromLTRB(left - 0.3, top - 0.3, left + pw + 0.3, bottom + 0.3), p);
+        j = k + 1;
+      }
+    }
+    // 2) 입체 구슬: 구슬 이미지 하나를 색만 바꿔 모든 알갱이 위치에 한 번에 찍음
+    if (beads) {
+      int total = 0;
+      for (final col in view) {
+        total += col.length;
+      }
+      if (total > 0) {
+        final xf = Float32List(total * 4), rc = Float32List(total * 4);
+        final colors = Int32List(total);
+        final size = min(pw, ph) * 1.04;
+        final scale = size / _SandArtScreenState.beadSprite;
+        int i = 0;
+        for (int x = 0; x < s.gw; x++) {
+          final col = view[x];
+          final n = col.length;
+          final off = s.colOff[x] * ph;
+          final tx = r.left + x * pw + (pw - size) / 2;
+          for (int j = 0; j < n; j++) {
+            final ty = r.top + (s.gh - n + j) * ph - off + (ph - size) / 2;
+            xf[i * 4] = scale;
+            xf[i * 4 + 1] = 0;
+            xf[i * 4 + 2] = tx;
+            xf[i * 4 + 3] = ty;
+            rc[i * 4] = 0;
+            rc[i * 4 + 1] = 0;
+            rc[i * 4 + 2] = _SandArtScreenState.beadSprite;
+            rc[i * 4 + 3] = _SandArtScreenState.beadSprite;
+            colors[i] = s.paletteArgb[col[j]];
+            i++;
+          }
+        }
+        final ap = Paint()..filterQuality = FilterQuality.medium;
+        canvas.drawRawAtlas(s.beadImg!, xf, rc, colors, BlendMode.modulate, null, ap);
+        canvas.drawRawAtlas(s.glossImg!, xf, rc, null, null, null, ap);
+      }
+    }
+    canvas.restore();
+  }
+
+  void _drawRoad(Canvas canvas, Size size) {
+    final r = s.roadRect;
+    canvas.drawRect(r, Paint()..color = const Color(0xFFB9B6C4));
+    canvas.drawRect(Rect.fromLTWH(r.left, r.top, r.width, 3), Paint()..color = const Color(0xFF9A97A6));
+    canvas.drawRect(Rect.fromLTWH(r.left, r.bottom - 3, r.width, 3), Paint()..color = const Color(0xFF9A97A6));
+    for (int i = 0; i < _maxSlots; i++) {
+      final sr = s.slotRect(i, s.slotCount);
+      if (i >= s.slotCount) continue;
+      canvas.drawRRect(RRect.fromRectAndRadius(sr, const Radius.circular(8)),
+          Paint()..color = Colors.white.withValues(alpha: 0.35));
+      canvas.drawRRect(RRect.fromRectAndRadius(sr, const Radius.circular(8)), Paint()
+        ..color = Colors.white.withValues(alpha: 0.8)
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 1.5);
+    }
+  }
+
+  void _drawLot(Canvas canvas) {
+    final r = s.lotRect.inflate(6);
+    canvas.drawRRect(RRect.fromRectAndRadius(r, const Radius.circular(16)), Paint()..color = const Color(0xFFD8D5E0));
+    final line = Paint()
+      ..color = Colors.white.withValues(alpha: 0.35)
+      ..strokeWidth = 1;
+    for (int i = 1; i < _lotCols; i++) {
+      final x = s.lotRect.left + i * s.cell;
+      canvas.drawLine(Offset(x, s.lotRect.top), Offset(x, s.lotRect.bottom), line);
+    }
+    for (int i = 1; i < _lotRows; i++) {
+      final y = s.lotRect.top + i * s.cell;
+      canvas.drawLine(Offset(s.lotRect.left, y), Offset(s.lotRect.right, y), line);
+    }
+  }
+
+  void _drawParked(Canvas canvas, _Vehicle v) {
+    var c = s._vehicleCenter(v);
+    if (v.bump > 0) {
+      final k = sin(v.bump * pi);
+      c += s._dirVec(v.dir) * (v.bumpDist * s.cell * k);
+    }
+    _drawVehicle(canvas, c, v.angle, v.len, v.color, s.cell, 1, lenScale: v.diagonal ? sqrt2 : 1, small: v.size == 0);
+  }
+
+  void _drawMoving(Canvas canvas, _Vehicle v) {
+    switch (v.state) {
+      case _VState.exiting:
+        final from = v.t == 0 ? s._vehicleCenter(v) : v.exitFrom;
+        final c = from + s._dirVec(v.dir) * (v.exitDist * s.cell * Curves.easeIn.transform(v.t.clamp(0, 1)));
+        _drawVehicle(canvas, c, v.angle, v.len, v.color, s.cell, 1, lenScale: v.diagonal ? sqrt2 : 1, small: v.size == 0);
+        break;
+      case _VState.toSlot:
+        final t = Curves.easeInOut.transform(v.t.clamp(0, 1));
+        final to = s._slotCenter(v.slot);
+        final c = Offset.lerp(v.exitTo, to, t)!;
+        double a0 = v.angle;
+        final a = a0 + (_wrap(0 - a0)) * t;
+        final scale = _slotScale(v) / s.cell;
+        final sc = 1 + (scale - 1) * t;
+        _drawVehicle(canvas, c, a, v.len, v.color, s.cell * sc, 1, lenScale: v.diagonal ? sqrt2 + (1 - sqrt2) * t : 1, small: v.size == 0);
+        break;
+      case _VState.inSlot:
+        _drawSlotVehicle(canvas, v, 1, 0);
+        break;
+      case _VState.leaving:
+        // 짐을 싣고 오른쪽으로 떠남
+        _drawSlotVehicle(canvas, v, 1, 0, dx: v.t * v.t * s.contentW);
+        break;
+      default:
+        break;
+    }
+  }
+
+  double _slotScale(_Vehicle v) {
+    final sr = s.slotRect(0, s.slotCount);
+    return min(sr.width * 0.95, sr.height * 0.92 / (v.len * 0.95));
+  }
+
+  void _drawSlotVehicle(Canvas canvas, _Vehicle v, double alpha, double dy, {double dx = 0}) {
+    final c = s._slotCenter(v.slot) + Offset(dx, dy);
+    final angle = dx > 0 ? min(1.0, dx / 20) * pi / 2 : 0.0;
+    _drawVehicle(canvas, c, angle, v.len, v.color, _slotScale(v), alpha.clamp(0, 1), small: v.size == 0,
+        load: v.capacity == 0 ? 0 : (v.capacity - v.remaining) / v.capacity);
+    if (v.state == _VState.inSlot && v.remaining > 0) {
+      final tp = TextPainter(
+        text: TextSpan(
+          text: '${v.remaining}',
+          style: TextStyle(
+            color: Colors.white,
+            fontSize: 12,
+            fontWeight: FontWeight.w900,
+            shadows: const [Shadow(color: Colors.black87, blurRadius: 3)],
+          ),
+        ),
+        textDirection: ui.TextDirection.ltr,
+      )..layout();
+      tp.paint(canvas, c + Offset(-tp.width / 2, -tp.height / 2));
+    }
+  }
+
+  static double _wrap(double a) {
+    while (a > pi) { a -= 2 * pi; }
+    while (a < -pi) { a += 2 * pi; }
+    return a;
+  }
+
+  /// 위에서 본 트럭을 (c) 중심, 위쪽 방향으로 그린 뒤 회전 (모두 벡터 도형).
+  /// 앞 범퍼 · 캡(앞유리) · 짐칸 · 바퀴 · 테두리 있는 큰 화살표.
+  /// len 2 = 중형 트럭, 3 = 대형 트럭. [lenScale]: 대각선 트럭은 √2배 길게.
+  void _drawVehicle(Canvas canvas, Offset c, double angle, int len, int color, double cellSz, double alpha,
+      {double load = 0, double lenScale = 1, bool small = false}) {
+    // 대각선 트럭은 자기 칸 안에만 그려지도록 (끝이 옆 대각선 칸으로 튀어나가 다른 트럭과 겹치지 않게):
+    // 가로세로 길이 = len칸 - 0.28,  대각선 길이 = (len-1)√2칸 + 0.8 (끝이 칸 중심에서 0.4칸까지만)
+    final dt = ((lenScale - 1) / (sqrt2 - 1)).clamp(0.0, 1.0); // 0 = 가로세로, 1 = 대각선
+    final w = cellSz * (0.66 - 0.1 * dt);
+    final hStraight = cellSz * len - cellSz * 0.28;
+    final hDiag = cellSz * ((len - 1) * sqrt2 + 0.8);
+    // 소형 트럭은 2칸을 차지하지만 짧게 (약 1.6칸)
+    final h = (hStraight + (hDiag - hStraight) * dt) * (small ? 0.78 : 1.0);
+    final base = s.truckColors[color];
+    final dark = Color.lerp(base, Colors.black, 0.35)!;
+    final shade = Color.lerp(base, Colors.black, 0.16)!;
+    final light = Color.lerp(base, Colors.white, 0.28)!;
+    final outline = Color.lerp(base, Colors.black, 0.55)!;
+    Color al(Color x) => x.withValues(alpha: x.a * alpha);
+    canvas.save();
+    canvas.translate(c.dx, c.dy);
+    canvas.rotate(angle);
+    final top = -h / 2, bottom = h / 2;
+    final cab = h * (len == 2 ? 0.34 : 0.25); // 캡 길이
+    final rr = w * 0.2;
+    final lw = max(0.8, cellSz * 0.035); // 테두리 두께
+    final stroke = Paint()
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = lw
+      ..color = al(outline);
+    // 좌우로 어두운-밝은-어두운 그라데이션 (둥근 차체 느낌)
+    Paint bodyPaint(Rect r, Color mid) => Paint()
+      ..shader = LinearGradient(colors: [al(shade), al(mid), al(mid), al(shade)], stops: const [0, 0.3, 0.7, 1])
+          .createShader(r);
+
+    // 그림자
+    canvas.drawRRect(RRect.fromRectAndRadius(Rect.fromLTRB(-w / 2, top + 2, w / 2, bottom + 3), Radius.circular(rr)),
+        Paint()..color = al(Colors.black.withValues(alpha: 0.22)));
+
+    // 바퀴 (차체 양옆으로 살짝 튀어나옴)
+    final tw = w * 0.17, th = cellSz * 0.3;
+    final tire = Paint()..color = al(const Color(0xFF26262C));
+    final hub = Paint()..color = al(const Color(0xFF5A5A66));
+    // 바퀴 축: 소형·중형 2개, 대형 3개
+    final axles = <double>[top + cab * 0.62, bottom - cellSz * 0.32, if (len >= 3) bottom - cellSz * 0.7];
+    for (final ay in axles) {
+      for (final sx in [-1.0, 1.0]) {
+        final x0 = sx < 0 ? -w / 2 - tw * 0.45 : w / 2 - tw * 0.55;
+        final t = RRect.fromRectAndRadius(Rect.fromLTWH(x0, ay - th / 2, tw, th), Radius.circular(tw * 0.45));
+        canvas.drawRRect(t, tire);
+        canvas.drawRRect(
+            RRect.fromRectAndRadius(Rect.fromLTWH(x0 + tw * 0.3, ay - th * 0.3, tw * 0.4, th * 0.6), Radius.circular(tw * 0.2)),
+            hub);
+      }
+    }
+
+    // 짐칸
+    final box = Rect.fromLTRB(-w / 2, top + cab + w * 0.04, w / 2, bottom);
+    final boxR = RRect.fromRectAndRadius(box, Radius.circular(rr));
+    canvas.drawRRect(boxR.shift(Offset(0, lw)), Paint()..color = al(dark)); // 아래쪽 두께
+    canvas.drawRRect(boxR, bodyPaint(box, base));
+    final lid = box.deflate(w * 0.09);
+    canvas.drawRRect(RRect.fromRectAndRadius(lid, Radius.circular(rr * 0.7)), bodyPaint(lid, light));
+    // 실은 모래 (대기칸에서 뒤쪽부터 차오름)
+    if (load > 0) {
+      final lh = lid.height * load.clamp(0.0, 1.0);
+      canvas.drawRRect(
+          RRect.fromRectAndRadius(Rect.fromLTRB(lid.left, lid.bottom - lh, lid.right, lid.bottom), Radius.circular(rr * 0.7)),
+          Paint()..color = al(Color.lerp(base, Colors.black, 0.2)!));
+    }
+    canvas.drawRRect(boxR, stroke);
+
+    // 앞 범퍼 (회색)
+    final bumper = Rect.fromLTRB(-w * 0.42, top - w * 0.05, w * 0.42, top + w * 0.12);
+    canvas.drawRRect(RRect.fromRectAndRadius(bumper, Radius.circular(w * 0.08)), Paint()..color = al(const Color(0xFFB8BCC6)));
+    canvas.drawRRect(RRect.fromRectAndRadius(bumper, Radius.circular(w * 0.08)),
+        Paint()
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = lw * 0.8
+          ..color = al(const Color(0xFF7A7E88)));
+    // 캡
+    final cabRect = Rect.fromLTRB(-w * 0.47, top + w * 0.04, w * 0.47, top + cab);
+    final cabR = RRect.fromRectAndCorners(cabRect,
+        topLeft: Radius.circular(rr * 1.3), topRight: Radius.circular(rr * 1.3),
+        bottomLeft: Radius.circular(rr * 0.5), bottomRight: Radius.circular(rr * 0.5));
+    canvas.drawRRect(cabR, bodyPaint(cabRect, base));
+    canvas.drawRRect(cabR, stroke);
+    // 앞유리 (사다리꼴, 파란 그라데이션 + 반사광)
+    final gy0 = top + cab * 0.14, gy1 = top + cab * 0.46;
+    final glass = Path()
+      ..moveTo(-w * 0.34, gy0)
+      ..lineTo(w * 0.34, gy0)
+      ..lineTo(w * 0.27, gy1)
+      ..lineTo(-w * 0.27, gy1)
+      ..close();
+    canvas.drawPath(
+        glass,
+        Paint()
+          ..shader = const LinearGradient(begin: Alignment.topCenter, end: Alignment.bottomCenter,
+                  colors: [Color(0xFF8FD3FF), Color(0xFF2F7FD0)])
+              .createShader(Rect.fromLTRB(-w * 0.34, gy0, w * 0.34, gy1))
+          ..color = al(Colors.white));
+    canvas.drawLine(Offset(-w * 0.18, gy0 + (gy1 - gy0) * 0.25), Offset(w * 0.05, gy0 + (gy1 - gy0) * 0.25),
+        Paint()
+          ..color = al(Colors.white.withValues(alpha: 0.7))
+          ..strokeWidth = max(0.6, (gy1 - gy0) * 0.14)
+          ..strokeCap = StrokeCap.round);
+    // 캡 지붕 (밝은 판)
+    canvas.drawRRect(
+        RRect.fromRectAndRadius(Rect.fromLTRB(-w * 0.3, gy1 + cab * 0.08, w * 0.3, top + cab - cab * 0.1), Radius.circular(rr * 0.5)),
+        Paint()..color = al(light.withValues(alpha: 0.7)));
+
+    // 화살표 (짐칸 위, 진행 방향) - 흰색 + 진한 테두리라 밝은 트럭에서도 잘 보임
+    final cx = 0.0, cy = (box.top + box.bottom) / 2;
+    final a = min(w * 0.36, box.height * 0.32);
+    final arrow = Path()
+      ..moveTo(cx, cy - a * 1.15)
+      ..lineTo(cx + a * 0.95, cy - a * 0.15)
+      ..lineTo(cx + a * 0.38, cy - a * 0.15)
+      ..lineTo(cx + a * 0.38, cy + a)
+      ..lineTo(cx - a * 0.38, cy + a)
+      ..lineTo(cx - a * 0.38, cy - a * 0.15)
+      ..lineTo(cx - a * 0.95, cy - a * 0.15)
+      ..close();
+    canvas.drawPath(arrow, Paint()..color = al(Colors.white));
+    canvas.drawPath(
+        arrow,
+        Paint()
+          ..style = PaintingStyle.stroke
+          ..strokeJoin = StrokeJoin.round
+          ..strokeWidth = lw * 1.1
+          ..color = al(outline));
+    canvas.restore();
+  }
+
+  void _drawGrains(Canvas canvas) {
+    final p = Paint();
+    for (final g in s.grains) {
+      if (g.owner.slot < 0) continue;
+      final to = s._slotCenter(g.owner.slot) + Offset(g.jitter * 8, 0);
+      final t = g.t;
+      final mid = Offset((g.from.dx + to.dx) / 2 + g.jitter * 20, g.from.dy + 6);
+      // 2차 베지어
+      final a = Offset.lerp(g.from, mid, t)!;
+      final b = Offset.lerp(mid, to, t)!;
+      final pos = Offset.lerp(a, b, t)!;
+      p.color = s.palette[g.color];
+      final sz = max(2.5, s.canvasRect.width / s.gw * 0.8);
+      canvas.drawRect(Rect.fromCenter(center: pos, width: sz, height: sz), p);
+    }
+  }
+
+  @override
+  bool shouldRepaint(covariant _Painter oldDelegate) => true;
+}

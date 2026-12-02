@@ -606,6 +606,23 @@
       "extraLife": "Extra Life",
       "extraLifeMessage": "Watch an ad to get an extra life.",
       "tapToSort": "Tap to drop the marble!"
+    },
+    "sandArt": {
+      "name": "Sand Art Trucks",
+      "subtitle": "Load the sand onto trucks!",
+      "description": "Load the colored sand from the picture onto matching cars until it's empty! Sand is loaded from the bottom row.",
+      "levelClear": "Picture Cleared!",
+      "levelValue": "Level {level}",
+      "nextLevel": "Next Level",
+      "slotsFull": "Waiting slots are full!",
+      "stuckTitle": "Nothing left to load",
+      "stuckMessage": "All slots are full.\nWatch an ad to add one more slot?",
+      "stuckNoSlot": "All slots are full.\nTry again!",
+      "addSlot": "Add Slot",
+      "addSlotMessage": "Watch an ad to add one waiting slot. (Max 7)",
+      "watchAd": "Watch Ad",
+      "maxSlots": "Maximum of 7 slots",
+      "preparing": "Preparing picture…"
     }
   },
   "dialog": {
