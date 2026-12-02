@@ -38,6 +38,7 @@ const int _minLotRows = 9, _maxLotRows = 14;
 int _lotRows = 12;
 const int _baseSlots = 5;
 const int _maxSlots = 7;
+const double _lapSeconds = 4.0; // 트럭이 도로를 한 바퀴 도는 시간
 /// 주차장에 여유 있게 들어가는 최대 차량 수 (칸 수의 약 28%, 최대 40): 12x9 → 30대, 12x12 이상 → 40대
 int _maxTrucks() => min((_lotCols * _lotRows * 0.28).floor(), 40);
 
@@ -219,6 +220,9 @@ class _Vehicle {
   Offset exitFrom = Offset.zero, exitTo = Offset.zero;
   double bump = 0, bumpDist = 0; // 막힘 애니메이션
   double pourTimer = 0;
+  double roadU = 0; // 도로 위 위치 (도로 왼쪽 끝에서 트럭 가운데까지의 거리, px)
+  bool queued = false; // 도로 입구가 막혀 들어갈 차례를 기다리는 중
+  int dispatchNo = 0; // 주차장에서 출발한 순서 (같은 색 트럭은 먼저 출발한 트럭부터 채움)
 
   _Vehicle(this.x, this.y, this.len, this.dir, [this.size = 1]);
 
@@ -454,6 +458,7 @@ class _SandArtScreenState extends State<SandArtScreen> with SingleTickerProvider
   int slotCount = _baseSlots;
   List<_Vehicle?> slots = [];
   bool ready = false;
+  bool simulation = false; // 레벨 생성 때 도로 규칙을 미리 돌려보는 가상 게임 (저장·알림 없음)
   bool ended = false;
   bool preparing = false; // 레벨 만드는 중 ("그림 준비 중" 표시)
   String? toast;
@@ -593,6 +598,8 @@ class _SandArtScreenState extends State<SandArtScreen> with SingleTickerProvider
       }));
     }
     paletteArgb = [for (final c in palette) c.toARGB32()];
+    // 새 그림 비율로 화면 배치를 다시 계산 (도로 규칙 검증이 실제 그림판 폭을 쓰도록)
+    if (_layoutSize != null) _computeLayout(_layoutSize!.width, _layoutSize!.height);
     carCap = _carCapacityFor(gw * gh, level);
     smallCap = max(10, (carCap * 0.8 / 10).round() * 10);
     busCap = (carCap * 1.5 / 10).round() * 10;
@@ -606,6 +613,8 @@ class _SandArtScreenState extends State<SandArtScreen> with SingleTickerProvider
       result = _assignColors(layout, _baseSlots);
       // 실제 게임처럼 매번 다른 열에서 실어도 끝까지 풀리는지 3번 더 확인
       if (result != null && !_verifyPlay(result, 3)) result = null;
+      // 실제 도로 규칙(이동·트럭 아래에서만 싣기·입구 양보)으로 끝까지 풀리는지 가상으로 돌려봄
+      if (result != null && canvasRect.width > 0 && !_verifyRoad(result)) result = null;
     }
     if (result == null && artLevels.isNotEmpty && artShift < artLevels.length - 1) {
       // 그래도 안 되면 다음 그림으로 대체 (빈 레벨 방지)
@@ -660,19 +669,21 @@ class _SandArtScreenState extends State<SandArtScreen> with SingleTickerProvider
 
   /// 대기칸 차량들([slotColor], [slotNeed])이 실을 수 있는 만큼 싣기. 실은 모래 수 반환.
   int _simPour(_Board sim, List<int> slotColor, List<int> slotNeed) {
+    // 도로에서처럼: 색이 다른 트럭들은 한 알씩 번갈아 싣고, 같은 색 트럭은 먼저 온 트럭부터 채움
     int removed = 0;
     bool progress = true;
     while (progress) {
       progress = false;
+      final seen = <int>{};
       for (int i = 0; i < slotColor.length; i++) {
-        while (slotNeed[i] > 0) {
-          final c = sim.pick(slotColor[i], _rng);
-          if (c < 0) break;
-          sim.take(c);
-          slotNeed[i]--;
-          removed++;
-          progress = true;
-        }
+        if (slotNeed[i] <= 0) continue;
+        if (!seen.add(slotColor[i])) continue; // 같은 색에서 먼저 온 트럭이 아직 덜 참
+        final c = sim.pick(slotColor[i], _rng);
+        if (c < 0) continue;
+        sim.take(c);
+        slotNeed[i]--;
+        removed++;
+        progress = true;
       }
     }
     for (int i = slotColor.length - 1; i >= 0; i--) {
@@ -750,8 +761,78 @@ class _SandArtScreenState extends State<SandArtScreen> with SingleTickerProvider
     return true;
   }
 
+  /// 이 레벨을 실제 게임과 같은 도로 규칙으로 [order] 순서대로 끝까지 플레이해 봄 (화면·저장 없이 빠르게).
+  /// 트럭은 대기칸이 비는 대로 출발. 다 비우면 true, 막히면 false.
+  bool _verifyRoad(List<_Vehicle> order) {
+    final sim = _SandArtScreenState()
+      ..simulation = true
+      ..ready = true
+      ..gw = gw
+      ..gh = gh
+      ..target = target
+      ..palette = palette
+      ..groupOf = groupOf
+      ..truckColors = truckColors
+      ..carCap = carCap
+      ..smallCap = smallCap
+      ..busCap = busCap
+      ..canvasRect = canvasRect
+      ..roadRect = roadRect
+      ..lotRect = lotRect
+      ..cell = cell
+      ..contentW = contentW
+      ..slotCount = _baseSlots
+      ..slots = List.filled(_maxSlots, null);
+    sim.board = sim._initBoard();
+    sim.colOff = List.filled(gw, 0.0);
+    sim.totalGrains = gw * gh;
+    final plan = [
+      for (final v in order)
+        _Vehicle(v.x, v.y, v.len, v.dir, v.size)
+          ..color = v.color
+          ..capacity = v.capacity
+          ..remaining = v.capacity
+    ];
+    sim.vehicles = List.of(plan);
+    int next = 0;
+    var now = Duration.zero;
+    const frame = Duration(microseconds: 33333); // 30fps 로 빠르게
+    for (int f = 0; f < 30 * 900; f++) {
+      if (sim._reservedSlots < sim.slotCount && next < plan.length) {
+        final v = plan[next];
+        final si = sim.slots.indexWhere((x) => x == null);
+        if (si >= 0 && si < sim.slotCount) {
+          sim.slots[si] = v;
+          v.slot = si;
+          v.state = _VState.toSlot; // 주차장에서 빠져나오는 시간은 생략
+          v.t = 0;
+          v.exitTo = Offset(roadRect.left, roadRect.center.dy);
+          v.dispatchNo = ++sim._dispatchCounter;
+          next++;
+        }
+      }
+      now += frame;
+      sim._tick(now);
+      if (sim.ended) return sim.taken >= sim.totalGrains;
+    }
+    return false;
+  }
+
   // ─── 입력 ─────────────────────────────────────────────
   int get _reservedSlots => slots.take(slotCount).where((s) => s != null).length;
+  int _dispatchCounter = 0;
+
+  /// 같은 색 트럭 중 먼저 출발해 아직 덜 찬 트럭이 있으면 그 트럭이 먼저 실음
+  /// (레벨 생성 때의 풀이 계산과 같은 순서 → 같은 색 트럭들이 모래를 나눠 실어 모두 덜 찬 채 막히는 것을 방지)
+  bool _myTurnToLoad(_Vehicle v) {
+    for (final o in vehicles) {
+      if (o != v && o.state == _VState.inSlot && !o.queued && o.color == v.color && o.remaining > 0 &&
+          o.dispatchNo < v.dispatchNo) {
+        return false;
+      }
+    }
+    return true;
+  }
 
   void _onTap(Offset pos) {
     if (!ready || ended) return;
@@ -799,6 +880,7 @@ class _SandArtScreenState extends State<SandArtScreen> with SingleTickerProvider
     v.state = _VState.exiting;
     v.t = 0;
     v.exitDist = free + v.len.toDouble() + 0.5;
+    v.dispatchNo = ++_dispatchCounter;
     setState(() {});
   }
 
@@ -837,13 +919,108 @@ class _SandArtScreenState extends State<SandArtScreen> with SingleTickerProvider
 
   Offset _dirVec(int dir) => Offset(_dirs[dir].x.toDouble(), _dirs[dir].y.toDouble());
 
-  Rect slotRect(int i, int count) {
-    final w = contentW / _maxSlots;
-    final startX = roadRect.center.dx - w * count / 2;
-    return Rect.fromLTWH(startX + i * w + 3, roadRect.top + 6, w - 6, roadRect.height - 12);
+  /// 도로 위 트럭을 그릴 때의 칸 크기 - 주차장과 같은 크기 유지
+  double get roadCell => cell;
+
+  /// 도로 위 트럭 길이 (px)
+  double truckLenPx(_Vehicle v) => v.len * roadCell * (v.size == 0 ? 0.78 : 1.0);
+
+  /// 화면 양옆 밖으로 이어지는 숨은 도로 길이 (가장 긴 트럭보다 길게)
+  double get roadMarginPx => roadCell * 3.2;
+
+  /// 도로 한 바퀴 길이 (화면 폭 + 양옆 숨은 구간)
+  double get roadLoopPx => roadRect.width + 2 * roadMarginPx;
+
+  /// 도로 입구 (화면 왼쪽 바깥)
+  double get roadEntryX => -roadMarginPx * 0.5;
+
+  Offset roadPos(_Vehicle v) => Offset(roadRect.left + v.roadU, roadRect.center.dy);
+
+  /// 원형 도로에서 [u] 자리에 [len] 길이 트럭이 들어갈 틈이 있는지
+  bool _roadFree(double u, double len, _Vehicle self) {
+    final loop = roadLoopPx;
+    for (final o in vehicles) {
+      if (o == self || o.queued) continue;
+      if (o.state != _VState.inSlot && o.state != _VState.leaving) continue;
+      var d = (o.roadU - u).abs() % loop;
+      d = min(d, loop - d);
+      if (d < (len + truckLenPx(o)) / 2 + 5) return false;
+    }
+    return true;
   }
 
-  Offset _slotCenter(int i) => slotRect(i, slotCount).center;
+  /// 도로 위 트럭 이동 (원형 도로).
+  /// - 앞 트럭과 간격을 유지 (너무 가까우면 멈춤)
+  /// - 입구에서 기다리는 트럭이 있으면, 화면 밖에서 입구로 다가오는 트럭이 멈춰서 자리를 양보
+  /// - 덜 찬 트럭은 오른쪽 끝을 지나 왼쪽에서 다시 들어오고, 가득 찬 트럭은 오른쪽 끝에서 떠남
+  bool _moveRoad(double dt) {
+    final loop = roadLoopPx;
+    final road = [
+      for (final v in vehicles)
+        if ((v.state == _VState.inSlot && !v.queued) || v.state == _VState.leaving) v
+    ];
+    final waiting = [
+      for (final v in vehicles)
+        if (v.state == _VState.inSlot && v.queued) v
+    ]..sort((a, b) => a.dispatchNo.compareTo(b.dispatchNo));
+    // 입구가 비어 있으면 먼저 온 트럭부터 진입
+    if (waiting.isNotEmpty && _roadFree(roadEntryX, truckLenPx(waiting.first), waiting.first)) {
+      final w = waiting.removeAt(0);
+      w.queued = false;
+      w.roadU = roadEntryX;
+      road.add(w);
+    }
+    if (road.isEmpty) return waiting.isNotEmpty;
+    final step = loop / _lapSeconds * dt;
+    final moves = <_Vehicle, double>{};
+    for (final v in road) {
+      double allowed = step;
+      final lv = truckLenPx(v);
+      for (final o in road) {
+        if (o == v) continue;
+        final d = (o.roadU - v.roadU) % loop; // 앞으로 o 까지 거리
+        final need = (lv + truckLenPx(o)) / 2 + 6;
+        if (d < loop / 2) allowed = min(allowed, d - need);
+      }
+      if (waiting.isNotEmpty) {
+        // 입구 바로 뒤(화면 밖)에서 다가오는 트럭은 입구 앞에서 멈춤
+        // (이미 입구 구간에 들어선 트럭은 그대로 지나가게 하고, 그 뒤에 충분히 떨어진 트럭만 멈춤)
+        final dE = (roadEntryX - v.roadU) % loop;
+        final need = (lv + truckLenPx(waiting.first)) / 2 + 6;
+        if (dE >= need && dE < roadMarginPx * 1.5 + need) allowed = min(allowed, dE - need);
+      }
+      moves[v] = max(0.0, allowed);
+    }
+    for (final v in road) {
+      v.roadU += moves[v]!;
+      if (v.roadU > roadRect.width + roadMarginPx) {
+        if (v.state == _VState.leaving) {
+          slots[v.slot] = null; // 가득 찬 트럭은 떠남
+          v.slot = -1;
+          v.t = 1;
+        } else {
+          v.roadU -= loop; // 덜 찬 트럭은 왼쪽에서 다시 들어옴
+        }
+      }
+    }
+    return true;
+  }
+
+  /// 트럭 바로 위(그림판 맨 아래)에 있는 열들 중 트럭 색 모래가 맨 아래인 열
+  int _pickUnderTruck(_Vehicle v) {
+    final pw = canvasRect.width / gw;
+    final cx = roadRect.left + v.roadU;
+    final half = truckLenPx(v) / 2;
+    if (cx + half < canvasRect.left || cx - half > canvasRect.right) return -1; // 그림판 밖
+    final c0 = max(0, ((cx - half - canvasRect.left) / pw).floor());
+    final c1 = min(gw - 1, ((cx + half - canvasRect.left) / pw).floor());
+    final opts = <int>[];
+    for (int c = c0; c <= c1; c++) {
+      final col = board.cols[c];
+      if (col.isNotEmpty && groupOf[col.last] == v.color) opts.add(c);
+    }
+    return opts.isEmpty ? -1 : opts[_rng.nextInt(opts.length)];
+  }
 
   Rect _pixRect(int r, int c) {
     final pw = canvasRect.width / gw, ph = canvasRect.height / gh;
@@ -882,14 +1059,18 @@ class _SandArtScreenState extends State<SandArtScreen> with SingleTickerProvider
             v.t = 1;
             v.state = _VState.inSlot;
             v.pourTimer = 0;
+            v.roadU = roadEntryX;
+            v.queued = true; // 입구에 틈이 생기면 도로로 들어감
           }
           changed = true;
           break;
         case _VState.inSlot:
-          if (v.remaining > 0) {
+          if (v.queued) break; // 입구에서 차례를 기다림 (_moveRoad 에서 진입)
+          changed = true;
+          if (v.remaining > 0 && _myTurnToLoad(v)) {
             v.pourTimer -= dt;
             while (v.pourTimer <= 0 && v.remaining > 0) {
-              final c = board.pick(v.color, _rng);
+              final c = _pickUnderTruck(v);
               if (c >= 0) {
                 final grainColor = board.cols[c].last; // 날아가는 모래는 그림 색 그대로
                 board.take(c);
@@ -902,31 +1083,26 @@ class _SandArtScreenState extends State<SandArtScreen> with SingleTickerProvider
                   final pr = _pixRect(gh - 1, c);
                   grains.add(_Grain(grainColor, pr.center, v, _rng.nextDouble() - 0.5));
                 }
-                v.pourTimer += 1.0 / carCap; // 승용차 기준 약 1초에 가득
+                v.pourTimer += 1.0 / carCap; // 아래에 실을 모래가 계속 있으면 약 1초에 가득
                 changed = true;
               } else {
-                v.pourTimer = 0.1;
+                v.pourTimer = 0; // 지금 위치엔 실을 모래가 없음 - 이동하면서 다시 확인
+                break;
               }
             }
-          } else if (v.inFlight == 0) {
-            v.state = _VState.leaving;
+          } else if (v.remaining == 0 && v.inFlight == 0) {
+            v.state = _VState.leaving; // 가득 참 - 도로 끝까지 가서 떠남
             v.t = 0;
-            changed = true;
           }
           break;
         case _VState.leaving:
-          v.t += dt / 0.5;
-          if (v.t >= 1) {
-            slots[v.slot] = null;
-            v.slot = -1;
-            v.t = 1;
-          }
-          changed = true;
+          changed = true; // 도로 끝까지 가면 _moveRoad 에서 떠남
           break;
         case _VState.parked:
           break;
       }
     }
+    if (_moveRoad(dt)) changed = true;
     vehicles.removeWhere((v) => v.state == _VState.leaving && v.t >= 1);
 
     for (int c = 0; c < colOff.length; c++) {
@@ -952,12 +1128,14 @@ class _SandArtScreenState extends State<SandArtScreen> with SingleTickerProvider
   void _checkEnd() {
     if (taken >= totalGrains && grains.isEmpty) {
       ended = true;
+      if (simulation) return;
       level++;
       _saveLevel();
       Future.delayed(const Duration(milliseconds: 500), () { if (mounted) _showClear(); });
       return;
     }
-    // 막힘: 대기칸 가득 + 이동/붓기 없음 + 부을 곳 없음
+    // 막힘: 도로가 가득 + 날아가는 모래 없음 + 도로 위 어떤 트럭도 실을 모래가 그림판 맨 아래에 없음
+    // (도로를 계속 돌기 때문에 맨 아래 어딘가에 자기 색이 있으면 언젠가 실을 수 있음)
     if (_reservedSlots < slotCount || grains.isNotEmpty) return;
     for (final v in slots.take(slotCount)) {
       if (v == null || v.state != _VState.inSlot) return;
@@ -965,6 +1143,7 @@ class _SandArtScreenState extends State<SandArtScreen> with SingleTickerProvider
       if (board.has(v.color)) return;
     }
     ended = true;
+    if (simulation) return;
     Future.delayed(const Duration(milliseconds: 300), () { if (mounted) _showStuck(); });
   }
 
@@ -1172,10 +1351,13 @@ class _SandArtScreenState extends State<SandArtScreen> with SingleTickerProvider
   }
 
   /// 주차장 칸은 26px 고정(좁은 화면만 축소), 세로 칸 수는 화면 높이에 맞춤, 남는 공간은 그림판
+  Size? _layoutSize; // 마지막 화면 크기 (레벨이 바뀌면 새 그림 비율로 다시 계산)
+
   void _computeLayout(double w, double h) {
+    _layoutSize = Size(w, h);
     const pad = 8.0, top = 10.0, gapRoad = 12.0, gapLot = 30.0;
     contentW = min(w, 520.0);
-    final roadH = min(h * 0.085, 56.0);
+    final roadH = max(48.0, min(h * 0.085, 56.0)); // 주차장 크기 트럭 + 채운 비율 글자가 들어가도록
     final fixed = top + gapRoad + roadH + gapLot + pad;
     // 1) 이 화면에 맞는 세로 칸 수 (그림판에 최소 38% 높이를 남김)
     final cellW = min(_cellPx, (contentW - 16) / _lotCols);
@@ -1307,15 +1489,12 @@ class _Painter extends CustomPainter {
     canvas.drawRect(r, Paint()..color = const Color(0xFFB9B6C4));
     canvas.drawRect(Rect.fromLTWH(r.left, r.top, r.width, 3), Paint()..color = const Color(0xFF9A97A6));
     canvas.drawRect(Rect.fromLTWH(r.left, r.bottom - 3, r.width, 3), Paint()..color = const Color(0xFF9A97A6));
-    for (int i = 0; i < _maxSlots; i++) {
-      final sr = s.slotRect(i, s.slotCount);
-      if (i >= s.slotCount) continue;
-      canvas.drawRRect(RRect.fromRectAndRadius(sr, const Radius.circular(8)),
-          Paint()..color = Colors.white.withValues(alpha: 0.35));
-      canvas.drawRRect(RRect.fromRectAndRadius(sr, const Radius.circular(8)), Paint()
-        ..color = Colors.white.withValues(alpha: 0.8)
-        ..style = PaintingStyle.stroke
-        ..strokeWidth = 1.5);
+    // 가운데 점선 (트럭이 달리는 방향 느낌)
+    final dash = Paint()
+      ..color = Colors.white.withValues(alpha: 0.7)
+      ..strokeWidth = 2;
+    for (double x = r.left + 6; x < r.right; x += 26) {
+      canvas.drawLine(Offset(x, r.center.dy + s.roadCell * 0.55), Offset(x + 12, r.center.dy + s.roadCell * 0.55), dash);
     }
   }
 
@@ -1353,51 +1532,42 @@ class _Painter extends CustomPainter {
         break;
       case _VState.toSlot:
         final t = Curves.easeInOut.transform(v.t.clamp(0, 1));
-        final to = s._slotCenter(v.slot);
+        // 도로 입구(화면 왼쪽 끝)로 날아가며 오른쪽을 향하도록 회전
+        final to = Offset(s.roadRect.left, s.roadRect.center.dy);
         final c = Offset.lerp(v.exitTo, to, t)!;
         double a0 = v.angle;
-        final a = a0 + (_wrap(0 - a0)) * t;
-        final scale = _slotScale(v) / s.cell;
+        final a = a0 + (_wrap(pi / 2 - a0)) * t;
+        final scale = s.roadCell / s.cell;
         final sc = 1 + (scale - 1) * t;
         _drawVehicle(canvas, c, a, v.len, v.color, s.cell * sc, 1, lenScale: v.diagonal ? sqrt2 + (1 - sqrt2) * t : 1, small: v.size == 0);
         break;
       case _VState.inSlot:
-        _drawSlotVehicle(canvas, v, 1, 0);
-        break;
       case _VState.leaving:
-        // 짐을 싣고 오른쪽으로 떠남
-        _drawSlotVehicle(canvas, v, 1, 0, dx: v.t * v.t * s.contentW);
+        if (!v.queued) _drawRoadVehicle(canvas, v);
         break;
       default:
         break;
     }
   }
 
-  double _slotScale(_Vehicle v) {
-    final sr = s.slotRect(0, s.slotCount);
-    return min(sr.width * 0.95, sr.height * 0.92 / (v.len * 0.95));
-  }
-
-  void _drawSlotVehicle(Canvas canvas, _Vehicle v, double alpha, double dy, {double dx = 0}) {
-    final c = s._slotCenter(v.slot) + Offset(dx, dy);
-    final angle = dx > 0 ? min(1.0, dx / 20) * pi / 2 : 0.0;
-    _drawVehicle(canvas, c, angle, v.len, v.color, _slotScale(v), alpha.clamp(0, 1), small: v.size == 0,
-        load: v.capacity == 0 ? 0 : (v.capacity - v.remaining) / v.capacity);
-    if (v.state == _VState.inSlot && v.remaining > 0) {
-      final tp = TextPainter(
-        text: TextSpan(
-          text: '${v.remaining}',
-          style: TextStyle(
-            color: Colors.white,
-            fontSize: 12,
-            fontWeight: FontWeight.w900,
-            shadows: const [Shadow(color: Colors.black87, blurRadius: 3)],
-          ),
+  /// 도로 위 트럭: 오른쪽을 향해 달리고, 채운 비율(%)을 표시
+  void _drawRoadVehicle(Canvas canvas, _Vehicle v) {
+    final c = s.roadPos(v);
+    final load = v.capacity == 0 ? 1.0 : (v.capacity - v.remaining) / v.capacity;
+    _drawVehicle(canvas, c, pi / 2, v.len, v.color, s.roadCell, 1, small: v.size == 0, load: load);
+    final tp = TextPainter(
+      text: TextSpan(
+        text: '${(load * 100).floor()}%',
+        style: const TextStyle(
+          color: Colors.white,
+          fontSize: 11,
+          fontWeight: FontWeight.w900,
+          shadows: [Shadow(color: Colors.black87, blurRadius: 3)],
         ),
-        textDirection: ui.TextDirection.ltr,
-      )..layout();
-      tp.paint(canvas, c + Offset(-tp.width / 2, -tp.height / 2));
-    }
+      ),
+      textDirection: ui.TextDirection.ltr,
+    )..layout();
+    tp.paint(canvas, c + Offset(-tp.width / 2, s.roadCell * 0.38));
   }
 
   static double _wrap(double a) {
@@ -1412,11 +1582,12 @@ class _Painter extends CustomPainter {
   void _drawVehicle(Canvas canvas, Offset c, double angle, int len, int color, double cellSz, double alpha,
       {double load = 0, double lenScale = 1, bool small = false}) {
     // 대각선 트럭은 자기 칸 안에만 그려지도록 (끝이 옆 대각선 칸으로 튀어나가 다른 트럭과 겹치지 않게):
-    // 가로세로 길이 = len칸 - 0.28,  대각선 길이 = (len-1)√2칸 + 0.8 (끝이 칸 중심에서 0.4칸까지만)
+    // 가로세로 길이 = len칸 - 0.28,  대각선 길이 = 가로세로 길이 × 1.05
     final dt = ((lenScale - 1) / (sqrt2 - 1)).clamp(0.0, 1.0); // 0 = 가로세로, 1 = 대각선
     final w = cellSz * (0.66 - 0.1 * dt);
     final hStraight = cellSz * len - cellSz * 0.28;
-    final hDiag = cellSz * ((len - 1) * sqrt2 + 0.8);
+    // 대각선이어도 가로·세로 트럭과 거의 같은 길이로 (너무 길어 보이지 않게)
+    final hDiag = hStraight * 1.05;
     // 소형 트럭은 2칸을 차지하지만 짧게 (약 1.6칸)
     final h = (hStraight + (hDiag - hStraight) * dt) * (small ? 0.78 : 1.0);
     final base = s.truckColors[color];
@@ -1545,9 +1716,10 @@ class _Painter extends CustomPainter {
     final p = Paint();
     for (final g in s.grains) {
       if (g.owner.slot < 0) continue;
-      final to = s._slotCenter(g.owner.slot) + Offset(g.jitter * 8, 0);
+      // 그림판 맨 아래에서 바로 아래 지나가는 트럭으로 떨어짐
+      final to = s.roadPos(g.owner) + Offset(g.jitter * 8, 0);
       final t = g.t;
-      final mid = Offset((g.from.dx + to.dx) / 2 + g.jitter * 20, g.from.dy + 6);
+      final mid = Offset((g.from.dx + to.dx) / 2 + g.jitter * 6, (g.from.dy + to.dy) / 2);
       // 2차 베지어
       final a = Offset.lerp(g.from, mid, t)!;
       final b = Offset.lerp(mid, to, t)!;
