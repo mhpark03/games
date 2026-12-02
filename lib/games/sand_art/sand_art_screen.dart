@@ -347,8 +347,8 @@ class _Board {
         if (d > collapseDiff) {
           _moveTop(n, x, (d - collapseDiff + 1) ~/ 2);
           queue..add(x)..add(n);
-        } else if (-d > collapseDiff && cols[n].isNotEmpty) {
-          // (반대 방향은 원래 비어 있지 않던 열끼리만 - 다른 빈 열은 그 열이 빌 때 처리)
+        } else if (-d > collapseDiff) {
+          // 옆이 이미 비어 있던 열이어도 흘러 들어감 (빈 열 옆 수직 절벽 방지)
           _moveTop(x, n, (-d - collapseDiff + 1) ~/ 2);
           queue..add(x)..add(n);
         }
@@ -369,7 +369,7 @@ class _Board {
 
   /// 화면에 보일 모래 더미: 게임 규칙(어느 열에서 실리는지)은 그대로 두고,
   /// 옆 열보다 [diff]알 넘게 높은 열의 맨 위 알갱이를 낮은 옆 열 위로 흘려 자연스러운 비탈로 보이게 함.
-  /// (맨 아래 줄은 건드리지 않음 - 빈 열에는 흘려보내지 않음)
+  /// (빈 열 위로도 흘러내려 절벽이 생기지 않게 함 - 화면에만 보이는 모습)
   List<List<int>> displayCols(int diff) {
     final n = cols.length;
     // 1) 높이(숫자)만으로 먼저 무너뜨려 보고, 이웃 사이로 옮겨야 할 알갱이 수(흐름)를 기록
@@ -380,7 +380,6 @@ class _Board {
     while (moved && guard++ < 2000) {
       moved = false;
       for (int x = 0; x < n - 1; x++) {
-        if (h[x] == 0 || h[x + 1] == 0) continue; // 빈 열(맨 아래 줄)에는 흘려보내지 않음
         final d = h[x] - h[x + 1];
         if (d > diff) {
           final k = (d - diff + 1) ~/ 2;
