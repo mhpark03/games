@@ -42,9 +42,10 @@ FINE = 6  # 게임 격자 = 기본 격자 × 6 (모래 한 알이 아주 작아�
 MIN_ASPECT, MAX_ASPECT = 0.62, 1.6  # 그림 비율(가로/세로) 허용 범위, 벗어나면 가운데를 자름
 
 # 색 변환 설정
-MIN_DE = 10  # 트럭 색 구분을 위한 최소 색 차이 (ΔE)
-MIN_SHARE = 0.004  # 이보다 적은 색은 가까운 색으로 합침
-VIVID = 0.8  # 채도/밝기 보정 강도 (0 = 원본 색 유지)
+MIN_DE = 4  # 그림 색끼리 최소 차이 (ΔE) - 64색으로 자연스러운 명암을 남김
+MIN_SHARE = 0.001  # 이보다 적은 색은 가까운 색으로 합침
+VIVID = 0.25  # 채도/밝기 보정 강도 (0 = 원본 색 유지) - 약하게 해서 원래 색에 가깝게
+TRUCK_VIVID = 1.2  # 트럭 색 계열을 나눌 때·트럭 색에 쓰는 선명도 (그림 색과 별개)
 
 
 def candidates_path(dataset):
@@ -66,7 +67,7 @@ def grid_for(level, aspect):
     return gw, gh
 
 
-MAX_COLORS = 16
+MAX_COLORS = 64  # 그림 색 (화면 표시용). 트럭은 이를 묶은 색 계열(MAX_GROUPS)로 판정
 
 
 MAX_GROUPS = 8  # 트럭 색 계열 수 (그림 16색을 비슷한 색끼리 묶음)
@@ -147,6 +148,7 @@ KO_GENRES = [
     (('tiger', 'folk village', 'folk.village'), '호랑이 그림', 'tiger'),
 ]
 GENRE_CAP = 8  # 같은 종류는 최대 8단계 (골고루 섞이도록)
+MIN_SOURCE_RATIO = 0.7  # 잘라낸 원본 폭이 모래 격자 폭의 이 비율보다 작으면 제외
 
 
 def ko_title(d):
@@ -346,7 +348,7 @@ def majority(grid, k):
             for j in range(k):
                 counts[j] += win == j
     best = counts.argmax(0)
-    return np.where(counts.max(0) >= 5, best, grid)
+    return np.where(counts.max(0) >= 6, best, grid)
 
 
 def to_lab(rgb):
@@ -359,8 +361,9 @@ def to_lab(rgb):
     return np.stack([116 * f[..., 1] - 16, 500 * (f[..., 0] - f[..., 1]), 200 * (f[..., 1] - f[..., 2])], -1)
 
 
-def vivid(rgb):
+def vivid(rgb, strength=None):
     """모래처럼 선명하게: 채도/명도 살짝 올리기 (VIVID 로 강도 조절)"""
+    VIVID = strength if strength is not None else globals()['VIVID']  # noqa: N806
     h, l, s = colorsys.rgb_to_hls(*(np.clip(rgb, 0, 255) / 255))
     s = min(1.0, s * (1 + 0.35 * VIVID) + 0.08 * VIVID)
     # 밝은 색이 잘 보이도록 명도를 올림 (어두운 색은 덜, 밝은 색은 더)
@@ -545,9 +548,9 @@ def convert(d, level, groups=None):
     gw, gh = grid_for(level, img.width / img.height)
     k = colors_for_level(level)
     groups = groups or MAX_GROUPS
-    img = ImageEnhance.Color(img).enhance(1.2)
-    img = ImageEnhance.Contrast(img).enhance(1.12)
-    img = ImageEnhance.Brightness(img).enhance(1.08)
+    img = ImageEnhance.Color(img).enhance(1.05)
+    img = ImageEnhance.Contrast(img).enhance(1.05)
+    img = ImageEnhance.Brightness(img).enhance(1.03)
     small = img.resize((gw, gh), Image.BOX)
     px = np.asarray(small, dtype=float).reshape(-1, 3)
     _, lab = kmeans(to_lab(px), k)
@@ -591,7 +594,10 @@ def convert(d, level, groups=None):
     out = np.vectorize(idx.get)(grid)
 
     counts = np.bincount(out.ravel(), minlength=len(pal))
-    gof, truck = group_colors(pal, counts, groups)
+    # 트럭 색 계열은 '선명하게 한 색'으로 묶음 → 바랜 바탕색도 여러 계열로 나뉘고, 트럭 색끼리 구분이 잘 됨
+    # (화면에 보이는 그림 색은 원래 색에 가까운 pal 그대로)
+    pal_vivid = [vivid(c, TRUCK_VIVID) for c in pal]
+    gof, truck = group_colors(pal_vivid, counts, groups)
     gout = np.array(gof)[out]  # 트럭 색 계열 격자 (게임 판정용)
 
     diff = (gout[:, 1:] != gout[:, :-1]).mean() + (gout[1:, :] != gout[:-1, :]).mean()
@@ -603,7 +609,7 @@ def convert(d, level, groups=None):
         'palette': hexs(pal),  # 그림 색 (최대 16)
         'groups': gof,  # 그림 색 → 트럭 색 계열 번호
         'truckColors': hexs(truck),  # 트럭 색 계열
-        'data': ''.join(chr(48 + int(v)) for v in out.ravel()),  # 색 번호 0~15 → 문자 '0'~'?'
+        'data': ''.join(chr(48 + int(v)) for v in out.ravel()),  # 색 번호 0~63 → 문자 '0'~'o'
         'grid': gout,
         'frag': float(diff / 2), 'lum': lum, 'chroma': chroma,
         'dominant': float(np.bincount(gout.ravel()).max() / gout.size),
@@ -735,7 +741,16 @@ def build(dataset):
                  and d['key'] not in excluded]
     cands = [d for d in expand_crops(cands) if d['key'] not in excluded]
     scored = []
+    global USE_UPSCALE
     for d in cands:
+        # 잘라낸 원본(확대 전)이 모래 격자보다 많이 작으면 흐릿하므로 제외
+        USE_UPSCALE = False
+        raw = load_image(d)
+        USE_UPSCALE = True
+        gw8, gh8 = grid_for(8, raw.width / raw.height)
+        if raw.width < gw8 * MIN_SOURCE_RATIO:
+            print(f"  제외: {d['title']} {d['key'][-6:]} (원본 {raw.width}px < 격자 {gw8}칸 × {MIN_SOURCE_RATIO})")
+            continue
         r = convert(d, 8)
         # 색이 너무 적거나, 어둡거나, 칙칙하거나, 너무 잘게 쪼개진 그림 제외
         if (r['nColors'] < 4 or r['lum'] < 20 or r['chroma'] < 18 or r['frag'] > 0.4
