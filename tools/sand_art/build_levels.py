@@ -71,7 +71,7 @@ MAX_COLORS = 64  # 그림 색 (화면 표시용). 트럭은 이를 묶은 색 �
 
 
 MAX_GROUPS = 8  # 트럭 색 계열 수 (그림 16색을 비슷한 색끼리 묶음)
-GROUP_MIN_DE = 20  # 색 계열끼리 최소 색 차이 (트럭 색 구분)
+GROUP_MIN_DE = 24  # 색 계열끼리 최소 색 차이 (트럭 색 구분)
 
 
 def colors_for_level(level):
@@ -509,30 +509,84 @@ def load_image(d):
 USE_UPSCALE = True
 
 
+MIN_GROUP_SHARE = 0.015  # 그림의 1.5% 미만인 작은 계열은 가장 가까운 계열에 합침 (트럭 색 자리를 큰 색 구분에 씀)
+
+
 def group_colors(pal, counts, max_groups):
-    """그림 색들을 비슷한 색끼리 묶어 트럭 색 계열로: 가장 가까운 두 묶음을 계속 합침
-    (묶음 수가 max_groups 이하이고 서로 GROUP_MIN_DE 이상 차이 날 때까지)"""
-    groups = [[i] for i in range(len(pal))]
+    """처음 나누는 수를 늘려 가며 _group_colors 실행 → 작은 계열을 합친 뒤 max_groups 이하인 것 중 가장 잘게 나뉜 결과"""
     labs = to_lab(np.array(pal))
+    total = float(sum(counts))
+    best = None
+    for extra in range(0, 12):
+        of, _ = _group_colors(pal, counts, max_groups + extra)
+        groups = {}
+        for i, g in enumerate(of):
+            groups.setdefault(g, []).append(i)
+        groups = list(groups.values())
 
-    def mean_lab(g):
-        w = np.array([counts[i] for i in g], dtype=float)
-        return (labs[g] * w[:, None]).sum(0) / w.sum()
+        def mean(g):
+            w = np.array([counts[i] for i in g], float) + 1e-9
+            return (labs[g] * w[:, None]).sum(0) / w.sum()
 
-    while len(groups) > 1:
-        means = [mean_lab(g) for g in groups]
-        best = None
-        for a in range(len(groups)):
-            for b in range(a + 1, len(groups)):
-                dist = np.linalg.norm(means[a] - means[b])
-                if best is None or dist < best[0]:
-                    best = (dist, a, b)
-        if len(groups) <= max_groups and best[0] >= GROUP_MIN_DE:
+        while len(groups) > 3:
+            small = min(groups, key=lambda g: sum(counts[i] for i in g))
+            if sum(counts[i] for i in small) >= total * MIN_GROUP_SHARE:
+                break
+            groups.remove(small)
+            near = min(groups, key=lambda g: np.linalg.norm(mean(g) - mean(small)))
+            near += small
+        if len(groups) > max_groups:
             break
-        _, a, b = best
-        groups[a] += groups[b]
-        del groups[b]
+        if best is None or len(groups) >= len(best):
+            best = [list(g) for g in groups]
+    best.sort(key=lambda g: -sum(counts[i] for i in g))
     of = [0] * len(pal)
+    for gi, g in enumerate(best):
+        for i in g:
+            of[i] = gi
+    # 트럭 색: 계열 평균색에 가장 가까운 실제 색 (트럭끼리 평균색만큼 구분되고, 계열 모래와도 잘 맞음)
+    def rep(g):
+        w = np.array([counts[i] for i in g], float) + 1e-9
+        m = (labs[g] * w[:, None]).sum(0) / w.sum()
+        return pal[min(g, key=lambda i: np.linalg.norm(labs[i] - m))]
+    return of, [rep(g) for g in best]
+
+
+def _group_colors(pal, counts, max_groups):
+    """그림 색들을 비슷한 색끼리 묶어 트럭 색 계열로.
+    묶음 안의 '가장 먼 두 색' 거리(완전 연결)가 가장 작은 두 묶음부터 합침
+    (묶음 수가 max_groups 이하이고 서로 GROUP_MIN_DE 이상 차이 날 때까지).
+    평균색끼리 비교하면 비슷한 색이 사슬처럼 이어져 검정과 갈색이 한 계열이 되는 문제가 있었음."""
+    labs = to_lab(np.array(pal))
+    n = len(pal)
+    d = np.linalg.norm(labs[:, None, :] - labs[None, :, :], axis=-1)
+    groups = [[i] for i in range(n)]
+    gd = d.copy()  # 묶음 사이 거리 (완전 연결)
+    np.fill_diagonal(gd, np.inf)
+    alive = list(range(n))
+    w = np.array(counts, float) + 1e-9
+
+    def gmean(g):
+        return (labs[g] * w[g][:, None]).sum(0) / w[g].sum()
+
+    while len(alive) > 1:
+        sub = gd[np.ix_(alive, alive)]
+        k = int(np.argmin(sub))
+        a, b = alive[k // len(alive)], alive[k % len(alive)]
+        if len(alive) <= max_groups:
+            # 트럭 색끼리 구분되도록: 계열 평균색이 서로 GROUP_MIN_DE 이상 떨어져 있어야 멈춤
+            ms = [gmean(groups[x]) for x in alive]
+            mind = min(np.linalg.norm(ms[i] - ms[j]) for i in range(len(ms)) for j in range(i + 1, len(ms)))
+            if mind >= GROUP_MIN_DE:
+                break
+        groups[a] += groups[b]
+        groups[b] = []
+        alive.remove(b)
+        for o in alive:
+            if o != a:
+                gd[a, o] = gd[o, a] = max(gd[a, o], gd[b, o])
+    groups = sorted((g for g in groups if g), key=lambda g: -sum(counts[i] for i in g))
+    of = [0] * n
     for gi, g in enumerate(groups):
         for i in g:
             of[i] = gi
