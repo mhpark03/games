@@ -619,9 +619,9 @@
       "stuckMessage": "대기칸이 가득 찼어요.\n광고를 보고 대기칸을 1개 추가할까요?",
       "stuckNoSlot": "대기칸이 가득 찼어요.\n다시 도전해 보세요!",
       "addSlot": "대기칸 추가",
-      "addSlotMessage": "광고를 시청하면 대기칸이 1개 늘어납니다. (최대 7칸)",
+      "addSlotMessage": "광고를 시청하면 대기칸이 1개 늘어납니다. (최대 10칸)",
       "watchAd": "광고 보기",
-      "maxSlots": "대기칸은 최대 7칸입니다",
+      "maxSlots": "대기칸은 최대 10칸입니다",
       "preparing": "그림 준비 중…"
     }
   },

@@ -619,9 +619,9 @@
       "stuckMessage": "All slots are full.\nWatch an ad to add one more slot?",
       "stuckNoSlot": "All slots are full.\nTry again!",
       "addSlot": "Add Slot",
-      "addSlotMessage": "Watch an ad to add one waiting slot. (Max 7)",
+      "addSlotMessage": "Watch an ad to add one waiting slot. (Max 10)",
       "watchAd": "Watch Ad",
-      "maxSlots": "Maximum of 7 slots",
+      "maxSlots": "Maximum of 10 slots",
       "preparing": "Preparing picture…"
     }
   },

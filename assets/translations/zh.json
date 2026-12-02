@@ -619,9 +619,9 @@
       "stuckMessage": "等待位已满。\n观看广告增加一个等待位？",
       "stuckNoSlot": "等待位已满。\n再试一次吧！",
       "addSlot": "增加等待位",
-      "addSlotMessage": "观看广告可增加一个等待位。（最多7个）",
+      "addSlotMessage": "观看广告可增加一个等待位。（最多10个）",
       "watchAd": "观看广告",
-      "maxSlots": "等待位最多7个",
+      "maxSlots": "等待位最多10个",
       "preparing": "正在准备画作…"
     }
   },

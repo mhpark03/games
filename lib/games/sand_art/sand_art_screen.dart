@@ -37,7 +37,7 @@ const int _minLotRows = 9, _maxLotRows = 14;
 /// 주차장 세로 칸 수: 화면 높이에 맞춰 레벨 시작 때 정함 (9~14)
 int _lotRows = 12;
 const int _baseSlots = 5;
-const int _maxSlots = 7;
+const int _maxSlots = 10;
 const double _lapSeconds = 4.0; // 트럭이 도로를 한 바퀴 도는 시간
 /// 주차장에 여유 있게 들어가는 최대 차량 수 (칸 수의 약 28%, 최대 40): 12x9 → 30대, 12x12 이상 → 40대
 int _maxTrucks() => min((_lotCols * _lotRows * 0.28).floor(), 40);
@@ -218,6 +218,7 @@ class _Vehicle {
   double t = 0; // 애니메이션 진행
   double exitDist = 0; // 진행 방향 칸 수
   Offset exitFrom = Offset.zero, exitTo = Offset.zero;
+  double pathLen = 0; // 주차장 밖에서 도로 입구까지 곡선 길이 (px)
   double bump = 0, bumpDist = 0; // 막힘 애니메이션
   double pourTimer = 0;
   double roadU = 0; // 도로 위 위치 (도로 왼쪽 끝에서 트럭 가운데까지의 거리, px)
@@ -867,6 +868,7 @@ class _SandArtScreenState extends State<SandArtScreen> with SingleTickerProvider
       ..canvasRect = canvasRect
       ..roadRect = roadRect
       ..lotRect = lotRect
+      ..landscape = landscape
       ..cell = cell
       ..contentW = contentW
       ..slotCount = _baseSlots
@@ -894,7 +896,7 @@ class _SandArtScreenState extends State<SandArtScreen> with SingleTickerProvider
           v.slot = si;
           v.state = _VState.toSlot; // 주차장에서 빠져나오는 시간은 생략
           v.t = 0;
-          v.exitTo = Offset(roadRect.left, roadRect.center.dy);
+          v.exitTo = roadStart;
           v.dispatchNo = ++sim._dispatchCounter;
           next++;
         }
@@ -1022,7 +1024,19 @@ class _SandArtScreenState extends State<SandArtScreen> with SingleTickerProvider
   /// 도로 입구 (화면 왼쪽 바깥)
   double get roadEntryX => -roadMarginPx * 0.5;
 
-  Offset roadPos(_Vehicle v) => Offset(roadRect.left + v.roadU, roadRect.center.dy);
+  /// 가로 화면에서는 주차장이 오른쪽이라 도로가 오른쪽 → 왼쪽으로 흐름 (트럭이 그림 위를 가로지르지 않게)
+  bool get roadRtl => landscape;
+
+  /// 도로 위치 [u](입구에서부터 거리)의 화면 x 좌표
+  double roadX(double u) => roadRtl ? roadRect.right - u : roadRect.left + u;
+
+  /// 도로 위 트럭이 향하는 각도 (0 = 위쪽)
+  double get roadAngle => roadRtl ? -pi / 2 : pi / 2;
+
+  /// 도로 입구 (화면 끝, 트럭이 도로에 들어서는 곳)
+  Offset get roadStart => Offset(roadX(0), roadRect.center.dy);
+
+  Offset roadPos(_Vehicle v) => Offset(roadX(v.roadU), roadRect.center.dy);
 
   /// 원형 도로에서 [u] 자리에 [len] 길이 트럭이 들어갈 틈이 있는지
   bool _roadFree(double u, double len, _Vehicle self) {
@@ -1035,6 +1049,28 @@ class _SandArtScreenState extends State<SandArtScreen> with SingleTickerProvider
       if (d < (len + truckLenPx(o)) / 2 + 5) return false;
     }
     return true;
+  }
+
+  /// 주차장에서 나와 도로로 가는 속도 (초당 칸 수)
+  static const double _driveSpeed = 12;
+
+  /// 주차장을 빠져나온 곳에서 도로 입구(왼쪽 끝, 오른쪽을 향함)까지 가는 3차 베지어 곡선의 네 점.
+  /// 출발할 때는 트럭이 향하던 방향, 도착할 때는 도로 방향(오른쪽)으로 자연스럽게 꺾임.
+  (Offset, Offset, Offset, Offset) _drivePath(_Vehicle v) {
+    final p0 = v.exitTo;
+    final p3 = roadStart;
+    final k = max(cell * 2, (p3 - p0).distance * 0.45);
+    return (p0, p0 + _dirVec(v.dir) * k, p3 - Offset(roadRtl ? -k : k, 0), p3);
+  }
+
+  /// 곡선 위 [t] 위치와 진행 방향 각도 (0 = 위쪽, 시계방향)
+  (Offset, double) _drivePos(_Vehicle v, double t) {
+    final (p0, p1, p2, p3) = _drivePath(v);
+    final u = 1 - t;
+    final pos = p0 * (u * u * u) + p1 * (3 * u * u * t) + p2 * (3 * u * t * t) + p3 * (t * t * t);
+    final d = (p1 - p0) * (3 * u * u) + (p2 - p1) * (6 * u * t) + (p3 - p2) * (3 * t * t);
+    final a = d.distance < 1e-6 ? roadAngle : atan2(d.dx, -d.dy);
+    return (pos, a);
   }
 
   /// 도로 위 트럭 이동 (원형 도로).
@@ -1051,13 +1087,21 @@ class _SandArtScreenState extends State<SandArtScreen> with SingleTickerProvider
       for (final v in vehicles)
         if (v.state == _VState.inSlot && v.queued) v
     ]..sort((a, b) => a.dispatchNo.compareTo(b.dispatchNo));
+    // 도로 한 바퀴에 트럭이 꽉 차면 모두 멈추므로, 트럭 하나 이상 여유가 있을 때만 새 트럭이 들어감
+    double occ = 0;
+    for (final o in road) {
+      occ += truckLenPx(o) + 12;
+    }
+    bool fits(_Vehicle w) => occ + truckLenPx(w) + 12 <= loop - roadCell * 2.5;
     // 입구가 비어 있으면 먼저 온 트럭부터 진입
-    if (waiting.isNotEmpty && _roadFree(roadEntryX, truckLenPx(waiting.first), waiting.first)) {
+    if (waiting.isNotEmpty && fits(waiting.first) && _roadFree(roadEntryX, truckLenPx(waiting.first), waiting.first)) {
       final w = waiting.removeAt(0);
       w.queued = false;
       w.roadU = roadEntryX;
       road.add(w);
+      occ += truckLenPx(w) + 12;
     }
+    final yieldTo = waiting.isNotEmpty && fits(waiting.first) ? waiting.first : null;
     if (road.isEmpty) return waiting.isNotEmpty;
     final step = loop / _lapSeconds * dt;
     final moves = <_Vehicle, double>{};
@@ -1070,11 +1114,11 @@ class _SandArtScreenState extends State<SandArtScreen> with SingleTickerProvider
         final need = (lv + truckLenPx(o)) / 2 + 6;
         if (d < loop / 2) allowed = min(allowed, d - need);
       }
-      if (waiting.isNotEmpty) {
+      if (yieldTo != null) {
         // 입구 바로 뒤(화면 밖)에서 다가오는 트럭은 입구 앞에서 멈춤
         // (이미 입구 구간에 들어선 트럭은 그대로 지나가게 하고, 그 뒤에 충분히 떨어진 트럭만 멈춤)
         final dE = (roadEntryX - v.roadU) % loop;
-        final need = (lv + truckLenPx(waiting.first)) / 2 + 6;
+        final need = (lv + truckLenPx(yieldTo)) / 2 + 6;
         if (dE >= need && dE < roadMarginPx * 1.5 + need) allowed = min(allowed, dE - need);
       }
       moves[v] = max(0.0, allowed);
@@ -1097,7 +1141,7 @@ class _SandArtScreenState extends State<SandArtScreen> with SingleTickerProvider
   /// 트럭 바로 위(그림판 맨 아래)에 있는 열들 중 트럭 색 모래가 맨 아래인 열
   int _pickUnderTruck(_Vehicle v) {
     final pw = canvasRect.width / gw;
-    final cx = roadRect.left + v.roadU;
+    final cx = roadX(v.roadU);
     final half = truckLenPx(v) / 2;
     if (cx + half < canvasRect.left || cx - half > canvasRect.right) return -1; // 그림판 밖
     final c0 = max(0, ((cx - half - canvasRect.left) / pw).floor());
@@ -1133,16 +1177,20 @@ class _SandArtScreenState extends State<SandArtScreen> with SingleTickerProvider
       switch (v.state) {
         case _VState.exiting:
           if (v.t == 0) v.exitFrom = _vehicleCenter(v);
-          v.t += dt * 14 / v.exitDist;
+          v.t += dt * _driveSpeed / v.exitDist;
           if (v.t >= 1) {
             v.exitTo = v.exitFrom + _dirVec(v.dir) * v.exitDist * cell;
             v.state = _VState.toSlot;
             v.t = 0;
+            // 곡선 길이 (대략: 직선거리와 조절점 경로의 평균)
+            final (p0, p1, p2, p3) = _drivePath(v);
+            v.pathLen = ((p3 - p0).distance + (p1 - p0).distance + (p2 - p1).distance + (p3 - p2).distance) / 2;
           }
           changed = true;
           break;
         case _VState.toSlot:
-          v.t += dt / 0.4;
+          // 같은 속도로 곡선을 따라 달려 도로 입구로 (가상 검증에서는 곡선 길이 없이 0.4초)
+          v.t += v.pathLen > 0 ? dt * _driveSpeed * cell / v.pathLen : dt / 0.4;
           if (v.t >= 1) {
             v.t = 1;
             v.state = _VState.inSlot;
@@ -1507,9 +1555,9 @@ class _SandArtScreenState extends State<SandArtScreen> with SingleTickerProvider
   /// 가로 화면: 오른쪽에 주차장(위에 대기칸 표시), 왼쪽에 그림판과 그 아래 도로
   void _computeLandscape(double w, double h) {
     const pad = 8.0, gapRoad = 12.0, counterH = 34.0, gapMid = 20.0;
-    // 1) 주차장: 높이에 맞춰 세로 칸 수, 폭은 화면의 45% 이내
-    final cellW = min(_cellPx, (w * 0.45) / _lotCols);
-    final rows = ((h - counterH - pad * 2) / cellW).floor().clamp(_minLotRows, _maxLotRows);
+    // 1) 주차장: 세로 칸 수는 기본 칸 크기로 정하고, 칸은 화면 높이에 맞춰 크게 (최대 48px, 폭은 화면의 42% 이내)
+    final cellW = min(48.0, (w * 0.42) / _lotCols);
+    final rows = ((h - counterH - pad * 2) / min(_cellPx, cellW)).floor().clamp(_minLotRows, _maxLotRows);
     final prev = fitRows;
     fitRows = rows;
     if (pendingStart && prev == 0) {
@@ -1524,7 +1572,8 @@ class _SandArtScreenState extends State<SandArtScreen> with SingleTickerProvider
     contentW = lotW;
     // 2) 왼쪽: 그림판 + 도로 (도로는 왼쪽 영역 폭 전체)
     final leftW = lotLeft - gapMid;
-    final roadH = max(48.0, min(h * 0.12, 56.0));
+    // 도로 트럭도 주차장 트럭 크기라 도로 높이를 칸 크기에 맞춤 (트럭 + 채운 비율 글자)
+    final roadH = max(48.0, cell * 0.8 + 30);
     final aspect = gh == 0 ? 4 / 3 : gw / gh;
     final canvasMaxH = h - pad * 2 - 6 - gapRoad - roadH;
     double cw = leftW - 24;
@@ -1645,7 +1694,7 @@ class _Painter extends CustomPainter {
       ..color = Colors.white.withValues(alpha: 0.7)
       ..strokeWidth = 2;
     for (double x = r.left + 6; x < r.right; x += 26) {
-      canvas.drawLine(Offset(x, r.center.dy + s.roadCell * 0.55), Offset(x + 12, r.center.dy + s.roadCell * 0.55), dash);
+      canvas.drawLine(Offset(x, r.center.dy + s.roadCell * 0.55), Offset(min(x + 12, r.right), r.center.dy + s.roadCell * 0.55), dash);
     }
   }
 
@@ -1678,19 +1727,17 @@ class _Painter extends CustomPainter {
     switch (v.state) {
       case _VState.exiting:
         final from = v.t == 0 ? s._vehicleCenter(v) : v.exitFrom;
-        final c = from + s._dirVec(v.dir) * (v.exitDist * s.cell * Curves.easeIn.transform(v.t.clamp(0, 1)));
+        // 처음에만 살짝 가속하고 그 뒤로는 일정한 속도 (곡선 구간과 속도가 이어지게)
+        final tt = v.t.clamp(0.0, 1.0);
+        final e = tt < 0.25 ? tt * tt * 2 : tt - 0.125 + 0.125 * (tt - 0.25) / 0.75;
+        final c = from + s._dirVec(v.dir) * (v.exitDist * s.cell * e);
         _drawVehicle(canvas, c, v.angle, v.len, v.color, s.cell, 1, lenScale: v.diagonal ? sqrt2 : 1, small: v.size == 0);
         break;
       case _VState.toSlot:
-        final t = Curves.easeInOut.transform(v.t.clamp(0, 1));
-        // 도로 입구(화면 왼쪽 끝)로 날아가며 오른쪽을 향하도록 회전
-        final to = Offset(s.roadRect.left, s.roadRect.center.dy);
-        final c = Offset.lerp(v.exitTo, to, t)!;
-        double a0 = v.angle;
-        final a = a0 + (_wrap(pi / 2 - a0)) * t;
-        final scale = s.roadCell / s.cell;
-        final sc = 1 + (scale - 1) * t;
-        _drawVehicle(canvas, c, a, v.len, v.color, s.cell * sc, 1, lenScale: v.diagonal ? sqrt2 + (1 - sqrt2) * t : 1, small: v.size == 0);
+        // 곡선 도로를 따라 앞으로 달려 도로 입구로 (진행 방향으로 차체가 돌아감)
+        final t = v.t.clamp(0.0, 1.0);
+        final (c, a) = s._drivePos(v, t);
+        _drawVehicle(canvas, c, a, v.len, v.color, s.cell, 1, lenScale: v.diagonal ? sqrt2 + (1 - sqrt2) * t : 1, small: v.size == 0);
         break;
       case _VState.inSlot:
       case _VState.leaving:
@@ -1712,7 +1759,7 @@ class _Painter extends CustomPainter {
   void _drawRoadVehicle(Canvas canvas, _Vehicle v) {
     final c = s.roadPos(v);
     final load = v.capacity == 0 ? 1.0 : (v.capacity - v.remaining) / v.capacity;
-    _drawVehicle(canvas, c, pi / 2, v.len, v.color, s.roadCell, 1, small: v.size == 0, load: load);
+    _drawVehicle(canvas, c, s.roadAngle, v.len, v.color, s.roadCell, 1, small: v.size == 0, load: load);
     final tp = TextPainter(
       text: TextSpan(
         text: '${(load * 100).floor()}%',
@@ -1728,11 +1775,6 @@ class _Painter extends CustomPainter {
     tp.paint(canvas, c + Offset(-tp.width / 2, s.roadCell * 0.38));
   }
 
-  static double _wrap(double a) {
-    while (a > pi) { a -= 2 * pi; }
-    while (a < -pi) { a += 2 * pi; }
-    return a;
-  }
 
   /// 위에서 본 트럭을 (c) 중심, 위쪽 방향으로 그린 뒤 회전 (모두 벡터 도형).
   /// 앞 범퍼 · 캡(앞유리) · 짐칸 · 바퀴 · 테두리 있는 큰 화살표.
