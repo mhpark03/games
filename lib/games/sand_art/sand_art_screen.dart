@@ -1837,9 +1837,11 @@ class _Painter extends CustomPainter {
     final box = Rect.fromLTRB(-w / 2, top + cab + w * 0.04, w / 2, bottom);
     final boxR = RRect.fromRectAndRadius(box, Radius.circular(rr));
     canvas.drawRRect(boxR.shift(Offset(0, lw)), Paint()..color = al(dark)); // 아래쪽 두께
-    canvas.drawRRect(boxR, bodyPaint(box, base));
+    // 짐칸 테두리는 조금 어둡게, 가장 넓은 덮개는 트럭 색 그대로 (모래 색과 같아 보이게 - 예전엔 흰색을 섞어
+    // 검은 트럭이 회갈색으로 보였음)
+    canvas.drawRRect(boxR, bodyPaint(box, shade));
     final lid = box.deflate(w * 0.09);
-    canvas.drawRRect(RRect.fromRectAndRadius(lid, Radius.circular(rr * 0.7)), bodyPaint(lid, light));
+    canvas.drawRRect(RRect.fromRectAndRadius(lid, Radius.circular(rr * 0.7)), bodyPaint(lid, base));
     // 실은 모래 (대기칸에서 뒤쪽부터 차오름)
     if (load > 0) {
       final lh = lid.height * load.clamp(0.0, 1.0);
